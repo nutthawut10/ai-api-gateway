@@ -233,18 +233,32 @@ class AdminUserUpdateIn(BaseModel):
 
 class NodeCreateIn(BaseModel):
     node_name: str = Field(..., min_length=2, max_length=80)
+    node_type: str = Field("colab", pattern="^(colab|local)$")
+    google_account: str = Field("", max_length=160)
+    colab_notebook_url: str = Field("", max_length=500)
+    runtime_tier: str = Field("Free T4", max_length=64)
+    daily_token_limit: int = Field(500000, ge=0, le=1000000000)
     priority: int = Field(10, ge=1, le=100)
     supported_models: str = Field("qwen2.5-7b,llama-3.1-8b,typhoon-ocr", max_length=500)
 
 
 class NodeUpdateIn(BaseModel):
     status: Optional[str] = Field(None, pattern="^(ONLINE|OFFLINE|MAINTENANCE)$")
+    node_type: Optional[str] = Field(None, pattern="^(colab|local)$")
+    google_account: Optional[str] = Field(None, max_length=160)
+    colab_notebook_url: Optional[str] = Field(None, max_length=500)
+    runtime_tier: Optional[str] = Field(None, max_length=64)
+    daily_token_limit: Optional[int] = Field(None, ge=0, le=1000000000)
     priority: Optional[int] = Field(None, ge=1, le=100)
     supported_models: Optional[str] = Field(None, max_length=500)
 
 
 class NodeModelActionIn(BaseModel):
     model: str = Field(..., min_length=1, max_length=120)
+
+
+class NodeExecIn(BaseModel):
+    command: str = Field(..., min_length=1, max_length=1000)
 
 
 class NodeHeartbeatIn(BaseModel):
@@ -255,6 +269,10 @@ class NodeHeartbeatIn(BaseModel):
     vram_total_mb: int = Field(0, ge=0)
     supported_models: str = Field("", max_length=500)
     uptime_seconds: int = Field(0, ge=0)
+    node_type: Optional[str] = None
+    google_account: Optional[str] = None
+    os_user: Optional[str] = None
+    hostname: Optional[str] = None
 
 
 class ApiKeyCreateIn(BaseModel):
@@ -262,6 +280,11 @@ class ApiKeyCreateIn(BaseModel):
     scopes: str = Field("llm,ocr", pattern="^(llm,ocr|ocr,llm|llm|ocr)$")
     rpm_limit: int = Field(60, ge=1, le=10000)
     rpd_limit: int = Field(1000, ge=1, le=1000000)
+    daily_token_limit: int = Field(200000, ge=0, le=1000000000)
+    allowed_models: str = Field("*", max_length=500)
+    target_preference: str = Field("auto", pattern="^(auto|local|colab)$")
+    allowed_ips: str = Field("", max_length=500)
+    allowed_origins: str = Field("*", max_length=500)
     expires_days: Optional[int] = Field(90, ge=1, le=3650)
 
 
@@ -270,6 +293,11 @@ class ApiKeyUpdateIn(BaseModel):
     scopes: Optional[str] = Field(None, pattern="^(llm,ocr|ocr,llm|llm|ocr)$")
     rpm_limit: Optional[int] = Field(None, ge=1, le=10000)
     rpd_limit: Optional[int] = Field(None, ge=1, le=1000000)
+    daily_token_limit: Optional[int] = Field(None, ge=0, le=1000000000)
+    allowed_models: Optional[str] = Field(None, max_length=500)
+    target_preference: Optional[str] = Field(None, pattern="^(auto|local|colab)$")
+    allowed_ips: Optional[str] = Field(None, max_length=500)
+    allowed_origins: Optional[str] = Field(None, max_length=500)
     is_active: Optional[bool] = None
 
 
@@ -447,6 +475,13 @@ def _format_node_public(r: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": r["id"],
         "node_name": r["node_name"],
+        "node_type": str(r.get("node_type") or "colab"),
+        "google_account": str(r.get("google_account") or ""),
+        "colab_notebook_url": str(r.get("colab_notebook_url") or ""),
+        "runtime_tier": str(r.get("runtime_tier") or "Free T4"),
+        "daily_token_limit": int(r.get("daily_token_limit") or 500000),
+        "os_user": str(r.get("os_user") or ""),
+        "hostname": str(r.get("hostname") or ""),
         "tunnel_url": r.get("tunnel_url") or "",
         "gpu_name": r.get("gpu_name") or "Awaiting Heartbeat",
         "vram_used_mb": v_used,
@@ -670,6 +705,162 @@ def list_nodes(_: dict[str, Any] = Depends(get_current_user)):
     return {"nodes": [_format_node_public(dict(r)) for r in rows]}
 
 
+@app.get("/api/tokens/monitor")
+def token_limit_monitor(user: dict[str, Any] = Depends(get_current_user)):
+    _mark_stale_nodes_offline()
+    now = now_dt()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    since_30d = (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    since_24h = (now - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+
+    with db_session() as conn:
+        all_nodes = [dict(r) for r in conn.execute("SELECT * FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()]
+        node_type_map = {int(n["id"]): str(n.get("node_type") or "colab").lower() for n in all_nodes}
+
+        # Per-node today & 30d usage
+        node_today_rows = conn.execute(
+            """
+            SELECT node_id,
+                   COUNT(*) AS reqs,
+                   COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks
+            FROM request_logs
+            WHERE created_at >= ? AND node_id IS NOT NULL
+            GROUP BY node_id
+            """,
+            (today_start,),
+        ).fetchall()
+        node_30d_rows = conn.execute(
+            """
+            SELECT node_id,
+                   COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks
+            FROM request_logs
+            WHERE created_at >= ? AND node_id IS NOT NULL
+            GROUP BY node_id
+            """,
+            (since_30d,),
+        ).fetchall()
+
+        # 24h hourly series split by local vs colab
+        logs_24h = conn.execute(
+            """
+            SELECT node_id, (prompt_tokens + completion_tokens) AS toks, created_at
+            FROM request_logs
+            WHERE created_at >= ?
+            ORDER BY created_at ASC
+            """,
+            (since_24h,),
+        ).fetchall()
+
+        # API keys usage today
+        if user["role"] == "admin":
+            key_rows = conn.execute("SELECT * FROM api_keys ORDER BY id DESC").fetchall()
+        else:
+            key_rows = conn.execute("SELECT * FROM api_keys WHERE user_id=? ORDER BY id DESC", (user["id"],)).fetchall()
+        key_usage_rows = conn.execute(
+            """
+            SELECT api_key_id,
+                   COUNT(*) AS reqs,
+                   COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks
+            FROM request_logs
+            WHERE created_at >= ? AND api_key_id IS NOT NULL
+            GROUP BY api_key_id
+            """,
+            (today_start,),
+        ).fetchall()
+
+    n_today = {int(r["node_id"]): (int(r["toks"] or 0), int(r["reqs"] or 0)) for r in node_today_rows}
+    n_30d = {int(r["node_id"]): int(r["toks"] or 0) for r in node_30d_rows}
+    k_today = {int(r["api_key_id"]): (int(r["toks"] or 0), int(r["reqs"] or 0)) for r in key_usage_rows}
+
+    def _build_group(gtype: str) -> dict[str, Any]:
+        g_nodes = [n for n in all_nodes if str(n.get("node_type") or "colab").lower() == gtype]
+        used_today = 0
+        limit_today = 0
+        used_30d = 0
+        reqs_today = 0
+        items = []
+        for n in g_nodes:
+            nid = int(n["id"])
+            t_used, r_cnt = n_today.get(nid, (0, 0))
+            t_30 = n_30d.get(nid, 0)
+            lim = int(n.get("daily_token_limit") or 500000)
+            used_today += t_used
+            limit_today += lim
+            used_30d += t_30
+            reqs_today += r_cnt
+            item: dict[str, Any] = {
+                "id": nid,
+                "node_name": n["node_name"],
+                "status": n["status"],
+                "ws_connected": node_ws_registry.is_online(nid),
+                "used_today": t_used,
+                "daily_token_limit": lim,
+                "percent": round((t_used / lim) * 100.0, 1) if lim > 0 else 0.0,
+            }
+            if gtype == "colab":
+                item["google_account"] = str(n.get("google_account") or "")
+                item["runtime_tier"] = str(n.get("runtime_tier") or "Free T4")
+            items.append(item)
+        return {
+            "used_today": used_today,
+            "limit_today": limit_today,
+            "percent": round((used_today / limit_today) * 100.0, 1) if limit_today > 0 else 0.0,
+            "used_30d": used_30d,
+            "requests_today": reqs_today,
+            "nodes": items,
+        }
+
+    # Build 24h hourly buckets
+    buckets: dict[str, dict[str, int]] = {}
+    for h_offset in range(23, -1, -1):
+        dt = now - timedelta(hours=h_offset)
+        bkey = dt.strftime("%Y-%m-%d %H")
+        buckets[bkey] = {"local_tokens": 0, "colab_tokens": 0}
+    for lr in logs_24h:
+        bkey = str(lr["created_at"] or "")[:13]
+        if bkey not in buckets:
+            continue
+        toks = int(lr["toks"] or 0)
+        nid = lr["node_id"]
+        ntype = node_type_map.get(int(nid), "colab") if nid is not None else "colab"
+        if ntype == "local":
+            buckets[bkey]["local_tokens"] += toks
+        else:
+            buckets[bkey]["colab_tokens"] += toks
+
+    hourly_series = [
+        {"label": k[11:13] + ":00", "bucket": k, **v}
+        for k, v in sorted(buckets.items())
+    ]
+
+    api_keys_out = []
+    for kr in key_rows:
+        kd = dict(kr)
+        kid = int(kd["id"])
+        toks, reqs = k_today.get(kid, (0, 0))
+        api_keys_out.append(
+            {
+                "id": kid,
+                "name": kd["name"],
+                "key_prefix": kd["key_prefix"],
+                "tokens_today": toks,
+                "daily_token_limit": int(kd.get("daily_token_limit") or 200000),
+                "requests_today": reqs,
+                "rpd_limit": int(kd.get("rpd_limit") or 1000),
+                "target_preference": str(kd.get("target_preference") or "auto"),
+                "allowed_models": str(kd.get("allowed_models") or "*"),
+                "is_active": bool(kd.get("is_active", 1)),
+            }
+        )
+
+    return {
+        "local": _build_group("local"),
+        "colab": _build_group("colab"),
+        "api_keys": api_keys_out,
+        "hourly_series": hourly_series,
+    }
+
+
 @app.post("/api/nodes")
 def create_node(payload: NodeCreateIn, request: Request, _: dict[str, Any] = Depends(require_admin)):
     raw_secret, secret_hash = generate_node_secret()
@@ -680,17 +871,31 @@ def create_node(payload: NodeCreateIn, request: Request, _: dict[str, Any] = Dep
             raise HTTPException(status_code=409, detail="ชื่อ Node นี้มีอยู่ในระบบแล้ว")
         cur = conn.execute(
             """
-            INSERT INTO colab_nodes (node_name, node_secret_hash, supported_models, status, priority, created_at)
-            VALUES (?, ?, ?, 'OFFLINE', ?, ?)
+            INSERT INTO colab_nodes (
+                node_name, node_secret_hash, node_type, google_account, colab_notebook_url,
+                runtime_tier, daily_token_limit, supported_models, status, priority, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OFFLINE', ?, ?)
             """,
-            (name, secret_hash, payload.supported_models.strip(), payload.priority, now_str()),
+            (
+                name,
+                secret_hash,
+                payload.node_type,
+                payload.google_account.strip(),
+                payload.colab_notebook_url.strip(),
+                payload.runtime_tier.strip() or ("Local PC" if payload.node_type == "local" else "Free T4"),
+                payload.daily_token_limit,
+                payload.supported_models.strip(),
+                payload.priority,
+                now_str(),
+            ),
         )
         nid = cur.lastrowid
 
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "ai.nutthawut.dev"
     scheme = "https" if (request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https") else "http"
     gw_url = f"{scheme}://{host}" if "nutthawut.dev" in host else PUBLIC_GATEWAY_URL
-    snippet = generate_colab_worker_snippet(name, raw_secret, gateway_url=gw_url)
+    snippet = generate_colab_worker_snippet(name, raw_secret, gateway_url=gw_url, google_account=payload.google_account.strip())
     return {"ok": True, "id": nid, "node_name": name, "node_secret": raw_secret, "colab_snippet": snippet}
 
 
@@ -701,12 +906,24 @@ def update_node(node_id: int, payload: NodeUpdateIn, _: dict[str, Any] = Depends
         if not row:
             raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
         cur = dict(row)
-        new_status = payload.status if payload.status is not None else cur["status"]
-        new_prio = payload.priority if payload.priority is not None else cur["priority"]
-        new_models = payload.supported_models.strip() if payload.supported_models is not None else (cur.get("supported_models") or "")
         conn.execute(
-            "UPDATE colab_nodes SET status=?, priority=?, supported_models=? WHERE id=?",
-            (new_status, new_prio, new_models, node_id),
+            """
+            UPDATE colab_nodes
+            SET status=?, node_type=?, google_account=?, colab_notebook_url=?,
+                runtime_tier=?, daily_token_limit=?, priority=?, supported_models=?
+            WHERE id=?
+            """,
+            (
+                payload.status if payload.status is not None else cur["status"],
+                payload.node_type if payload.node_type is not None else (cur.get("node_type") or "colab"),
+                payload.google_account.strip() if payload.google_account is not None else (cur.get("google_account") or ""),
+                payload.colab_notebook_url.strip() if payload.colab_notebook_url is not None else (cur.get("colab_notebook_url") or ""),
+                payload.runtime_tier.strip() if payload.runtime_tier is not None else (cur.get("runtime_tier") or "Free T4"),
+                payload.daily_token_limit if payload.daily_token_limit is not None else int(cur.get("daily_token_limit") or 500000),
+                payload.priority if payload.priority is not None else int(cur.get("priority") or 10),
+                payload.supported_models.strip() if payload.supported_models is not None else (cur.get("supported_models") or ""),
+                node_id,
+            ),
         )
     return {"ok": True}
 
@@ -853,6 +1070,53 @@ def download_local_worker_script(node_id: int, _: dict[str, Any] = Depends(requi
     )
 
 
+@app.post("/api/nodes/{node_id}/inspect")
+async def inspect_node_system(node_id: int, _: dict[str, Any] = Depends(require_admin)):
+    if not node_ws_registry.is_online(node_id):
+        raise HTTPException(status_code=400, detail="Node นี้ไม่ได้เชื่อมต่อผ่าน WebSocket (Offline)")
+    try:
+        res = await node_ws_registry.call(node_id, "inspect_system", {}, timeout=20.0)
+        if isinstance(res, dict):
+            with db_session() as conn:
+                conn.execute(
+                    "UPDATE colab_nodes SET os_user=?, hostname=? WHERE id=?",
+                    (str(res.get("os_user") or "")[:100], str(res.get("hostname") or "")[:120], node_id),
+                )
+        return res
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"ไม่สามารถตรวจสอบระบบเครื่องได้: {e}")
+
+
+@app.post("/api/nodes/{node_id}/exec")
+async def exec_node_command(
+    node_id: int,
+    payload: NodeExecIn,
+    request: Request,
+    admin: dict[str, Any] = Depends(require_admin),
+):
+    if not node_ws_registry.is_online(node_id):
+        raise HTTPException(status_code=400, detail="Node นี้ไม่ได้เชื่อมต่อผ่าน WebSocket (Offline)")
+    ip = get_client_ip(request)
+    try:
+        res = await node_ws_registry.call(node_id, "exec_cmd", {"command": payload.command}, timeout=35.0)
+        log_gateway_request(
+            api_key_id=None,
+            user_id=admin["id"],
+            node_id=node_id,
+            endpoint=f"/api/nodes/{node_id}/exec",
+            model_name="remote-exec",
+            status_code=200 if (res or {}).get("ok") else 400,
+            latency_ms=float((res or {}).get("duration_ms") or 0),
+            request_preview=payload.command[:500],
+            response_preview=str((res or {}).get("stdout") or "")[:1000],
+            error_message=str((res or {}).get("stderr") or "")[:500],
+            client_ip=ip,
+        )
+        return res
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"ไม่สามารถรันคำสั่งได้: {e}")
+
+
 @app.websocket("/internal/nodes/ws")
 async def node_ws_endpoint(ws: WebSocket):
     secret = ws.query_params.get("secret", "").strip() or ws.headers.get("x-node-secret", "").strip()
@@ -902,14 +1166,18 @@ async def node_ws_endpoint(ws: WebSocket):
                 v_total = int(msg.get("vram_total_mb") or 0)
                 v_pct = round((v_used / v_total) * 100.0, 1) if v_total > 0 else 0.0
                 with db_session() as conn:
-                    cur_row = conn.execute("SELECT status, latency_ms FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+                    cur_row = conn.execute("SELECT status, latency_ms, os_user, hostname, google_account FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
                     st = "MAINTENANCE" if (cur_row and cur_row["status"] == "MAINTENANCE") else "ONLINE"
                     lat = float(cur_row["latency_ms"] or 0) if cur_row else 0.0
+                    os_u = str(msg.get("os_user") or (cur_row["os_user"] if cur_row else "") or "")[:100]
+                    h_name = str(msg.get("hostname") or (cur_row["hostname"] if cur_row else "") or "")[:120]
+                    g_acc = str(msg.get("google_account") or (cur_row["google_account"] if cur_row else "") or "")[:160]
                     conn.execute(
                         """
                         UPDATE colab_nodes
                         SET tunnel_url='ws://connected', gpu_name=?, vram_used_mb=?, vram_total_mb=?,
-                            supported_models=?, uptime_seconds=?, status=?, last_heartbeat_at=?
+                            supported_models=?, uptime_seconds=?, os_user=?, hostname=?, google_account=?,
+                            status=?, last_heartbeat_at=?
                         WHERE id=?
                         """,
                         (
@@ -918,6 +1186,9 @@ async def node_ws_endpoint(ws: WebSocket):
                             v_total,
                             str(msg.get("supported_models") or "")[:500],
                             int(msg.get("uptime_seconds") or 0),
+                            os_u,
+                            h_name,
+                            g_acc,
                             st,
                             ts,
                             node_id,
@@ -976,7 +1247,8 @@ async def node_heartbeat(payload: NodeHeartbeatIn, request: Request):
             """
             UPDATE colab_nodes
             SET tunnel_url=?, gpu_name=?, vram_used_mb=?, vram_total_mb=?,
-                supported_models=?, uptime_seconds=?, status=?, last_heartbeat_at=?
+                supported_models=?, uptime_seconds=?, os_user=?, hostname=?, google_account=?,
+                status=?, last_heartbeat_at=?
             WHERE id=?
             """,
             (
@@ -986,6 +1258,9 @@ async def node_heartbeat(payload: NodeHeartbeatIn, request: Request):
                 payload.vram_total_mb,
                 payload.supported_models.strip() or node.get("supported_models") or "",
                 payload.uptime_seconds,
+                (payload.os_user or "").strip() or node.get("os_user") or "",
+                (payload.hostname or "").strip() or node.get("hostname") or "",
+                (payload.google_account or "").strip() or node.get("google_account") or "",
                 new_status,
                 ts,
                 node["id"],
@@ -1020,7 +1295,9 @@ async def node_heartbeat(payload: NodeHeartbeatIn, request: Request):
 def list_api_keys(user: dict[str, Any] = Depends(get_current_user)):
     base = """
         SELECT k.id, k.user_id, u.username, k.name, k.key_prefix, k.scopes,
-               k.rpm_limit, k.rpd_limit, k.is_active, k.expires_at, k.last_used_at, k.created_at
+               k.rpm_limit, k.rpd_limit, k.daily_token_limit, k.allowed_models,
+               k.target_preference, k.allowed_ips, k.allowed_origins,
+               k.is_active, k.expires_at, k.last_used_at, k.created_at
         FROM api_keys k
         JOIN users u ON u.id = k.user_id
     """
@@ -1033,6 +1310,11 @@ def list_api_keys(user: dict[str, Any] = Depends(get_current_user)):
     for r in rows:
         d = dict(r)
         d["is_active"] = bool(d.get("is_active", 1))
+        d["daily_token_limit"] = int(d.get("daily_token_limit") or 200000)
+        d["allowed_models"] = str(d.get("allowed_models") or "*")
+        d["target_preference"] = str(d.get("target_preference") or "auto")
+        d["allowed_ips"] = str(d.get("allowed_ips") or "")
+        d["allowed_origins"] = str(d.get("allowed_origins") or "*")
         out.append(d)
     return {"keys": out}
 
@@ -1048,8 +1330,12 @@ def create_api_key(payload: ApiKeyCreateIn, user: dict[str, Any] = Depends(get_c
     with db_session() as conn:
         cur = conn.execute(
             """
-            INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes, rpm_limit, rpd_limit, is_active, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            INSERT INTO api_keys (
+                user_id, name, key_prefix, key_hash, scopes, rpm_limit, rpd_limit,
+                daily_token_limit, allowed_models, target_preference, allowed_ips, allowed_origins,
+                is_active, expires_at, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
             (
                 user["id"],
@@ -1059,6 +1345,11 @@ def create_api_key(payload: ApiKeyCreateIn, user: dict[str, Any] = Depends(get_c
                 payload.scopes,
                 payload.rpm_limit,
                 payload.rpd_limit,
+                payload.daily_token_limit,
+                payload.allowed_models.strip() or "*",
+                payload.target_preference,
+                payload.allowed_ips.strip(),
+                payload.allowed_origins.strip() or "*",
                 expires_at,
                 now_str(),
             ),
@@ -1079,7 +1370,9 @@ def update_api_key(key_id: int, payload: ApiKeyUpdateIn, user: dict[str, Any] = 
         conn.execute(
             """
             UPDATE api_keys
-            SET name=?, scopes=?, rpm_limit=?, rpd_limit=?, is_active=?
+            SET name=?, scopes=?, rpm_limit=?, rpd_limit=?,
+                daily_token_limit=?, allowed_models=?, target_preference=?, allowed_ips=?, allowed_origins=?,
+                is_active=?
             WHERE id=?
             """,
             (
@@ -1087,6 +1380,11 @@ def update_api_key(key_id: int, payload: ApiKeyUpdateIn, user: dict[str, Any] = 
                 payload.scopes if payload.scopes is not None else rec["scopes"],
                 payload.rpm_limit if payload.rpm_limit is not None else rec["rpm_limit"],
                 payload.rpd_limit if payload.rpd_limit is not None else rec["rpd_limit"],
+                payload.daily_token_limit if payload.daily_token_limit is not None else int(rec.get("daily_token_limit") or 200000),
+                (payload.allowed_models.strip() or "*") if payload.allowed_models is not None else str(rec.get("allowed_models") or "*"),
+                payload.target_preference if payload.target_preference is not None else str(rec.get("target_preference") or "auto"),
+                payload.allowed_ips.strip() if payload.allowed_ips is not None else str(rec.get("allowed_ips") or ""),
+                (payload.allowed_origins.strip() or "*") if payload.allowed_origins is not None else str(rec.get("allowed_origins") or "*"),
                 1 if (payload.is_active if payload.is_active is not None else bool(rec["is_active"])) else 0,
                 key_id,
             ),
@@ -1157,7 +1455,19 @@ async def v1_chat_completions(request: Request, response: Response):
     msgs = body.get("messages") or []
     req_preview = json.dumps(msgs[-2:] if isinstance(msgs, list) else msgs, ensure_ascii=False)[:1000]
 
-    nodes = select_online_nodes(model_name=model_name)
+    # Enforce allowed_models on API key
+    allowed_models_raw = str(caller.get("allowed_models") or "*").strip()
+    if allowed_models_raw and allowed_models_raw != "*":
+        allowed_set = {m.strip().lower() for m in allowed_models_raw.split(",") if m.strip()}
+        if allowed_set and model_name.strip().lower() not in allowed_set:
+            raise HTTPException(status_code=403, detail=f"API key is not permitted to use model '{model_name}'")
+
+    # Enforce target_preference (key preference takes precedence over body override)
+    key_pref = str(caller.get("target_preference") or "auto").lower()
+    req_pref = str(body.pop("target_node_type", "") or "auto").lower()
+    target_type = key_pref if key_pref in ("local", "colab") else (req_pref if req_pref in ("local", "colab") else "auto")
+
+    nodes = select_online_nodes(model_name=model_name, target_type=target_type)
     if not nodes:
         settings = get_all_settings()
         if settings.get("fallback_enabled") == "true" and settings.get("fallback_api_key"):

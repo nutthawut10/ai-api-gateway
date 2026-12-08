@@ -5,10 +5,17 @@ const state = {
   autoRefreshTimer: null,
   trafficChart: null,
   modelsChart: null,
+  tokensChart: null,
   dashData: null,
+  tokenMonitorData: null,
   nodes: [],
   keys: [],
-  chatHistory: [],
+  chatThreads: [],
+  activeChatId: null,
+  chatTarget: 'auto',
+  chatTemp: 0.7,
+  chatSystem: '',
+  chatSending: false,
   snippetLang: 'curl',
   logDebounce: null,
 };
@@ -20,9 +27,9 @@ const ICONS = {
 
 const PAGE_TITLES = {
   dashboard: 'Monitor Dashboard',
-  nodes: 'Colab GPU Nodes',
+  chat: 'AI Chatbot',
+  nodes: 'Colab & Local LLM',
   keys: 'API Keys & Quota',
-  playground: 'AI Playground',
   settings: 'Settings & Admin',
 };
 
@@ -116,6 +123,7 @@ function applyThemeUI(theme) {
     if (b) b.innerHTML = ico;
   });
   if (state.dashData) renderDashboardCharts(state.dashData);
+  if (state.tokenMonitorData) renderTokenMonitorChart(state.tokenMonitorData);
 }
 
 function toggleTheme() {
@@ -253,9 +261,9 @@ function navigate(page) {
     startAutoRefresh();
   } else {
     stopAutoRefresh();
+    if (page === 'chat') { initChatThreads(); loadPlaygroundModels(false); }
     if (page === 'nodes') loadNodesPage();
-    if (page === 'keys') loadKeysPage();
-    if (page === 'playground') loadPlaygroundModels();
+    if (page === 'keys') { loadKeysPage(); renderCodeSnippet(); }
     if (page === 'settings') loadSettingsPage();
   }
 }
@@ -287,8 +295,123 @@ function setDashRange(range) {
 }
 
 async function refreshDashboard(showToast = false) {
-  await Promise.all([loadDashboardSummary(), loadAppMonitor(), loadLogs()]);
+  await Promise.all([loadDashboardSummary(), loadAppMonitor(), loadTokenMonitor(), loadLogs()]);
   if (showToast) toast('อัปเดตข้อมูล Dashboard แล้ว', 'success');
+}
+
+// ==================== Local vs Colab Token Limit Monitor (v3) ====================
+async function loadTokenMonitor() {
+  try {
+    const d = await api('/api/tokens/monitor');
+    state.tokenMonitorData = d;
+    const loc = d.local || { used_today: 0, limit_today: 500000, percent: 0, used_30d: 0, requests_today: 0, nodes: [] };
+    const col = d.colab || { used_today: 0, limit_today: 500000, percent: 0, used_30d: 0, requests_today: 0, nodes: [] };
+
+    if ($('token-split-cards')) {
+      $('token-split-cards').innerHTML = `
+        <div class="token-quota-card">
+          <div class="row-gap" style="justify-content:space-between;">
+            <strong>Local PC / Ollama Tokens</strong>
+            <span class="badge badge-info tabular">${Number(loc.percent || 0).toFixed(1)}%</span>
+          </div>
+          ${renderProgressRow('วันนี้ (Today)', `${Number(loc.used_today || 0).toLocaleString()} / ${Number(loc.limit_today || 0).toLocaleString()}`, loc.percent || 0)}
+          <div class="muted small tabular">30 วันล่าสุด: ${Number(loc.used_30d || 0).toLocaleString()} tokens • ${Number(loc.requests_today || 0).toLocaleString()} reqs วันนี้</div>
+        </div>
+        <div class="token-quota-card">
+          <div class="row-gap" style="justify-content:space-between;">
+            <strong>Google Colab GPU Tokens</strong>
+            <span class="badge badge-warn tabular">${Number(col.percent || 0).toFixed(1)}%</span>
+          </div>
+          ${renderProgressRow('วันนี้ (Today)', `${Number(col.used_today || 0).toLocaleString()} / ${Number(col.limit_today || 0).toLocaleString()}`, col.percent || 0)}
+          <div class="muted small tabular">30 วันล่าสุด: ${Number(col.used_30d || 0).toLocaleString()} tokens • ${Number(col.requests_today || 0).toLocaleString()} reqs วันนี้</div>
+        </div>
+      `;
+    }
+
+    renderTokenMonitorChart(d);
+
+    const tbody = $('token-breakdown-body');
+    if (tbody) {
+      const rows = [];
+      (loc.nodes || []).forEach(n => rows.push({
+        label: n.node_name, sub: 'Local Node', kind: 'Local', used: n.used_today || 0, limit: n.daily_token_limit || 500000, pct: n.percent || 0,
+        action: state.user?.role === 'admin' ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="quickEditNodeLimit(${n.id}, ${n.daily_token_limit || 500000})">ปรับ Limit</button>` : '-',
+      }));
+      (col.nodes || []).forEach(n => rows.push({
+        label: n.node_name, sub: n.google_account || n.runtime_tier || 'Colab', kind: 'Colab', used: n.used_today || 0, limit: n.daily_token_limit || 500000, pct: n.percent || 0,
+        action: state.user?.role === 'admin' ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="quickEditNodeLimit(${n.id}, ${n.daily_token_limit || 500000})">ปรับ Limit</button>` : '-',
+      }));
+      (d.api_keys || []).forEach(k => rows.push({
+        label: `${k.name} (${k.key_prefix}...)`, sub: `Route: ${k.target_preference || 'auto'}`, kind: 'API Key', used: k.tokens_today || 0, limit: k.daily_token_limit || 200000,
+        pct: k.daily_token_limit ? Math.min(100, ((k.tokens_today || 0) / k.daily_token_limit) * 100) : 0,
+        action: `<button class="btn btn-ghost btn-pill btn-xs" onclick="quickEditKeyLimit(${k.id}, ${k.daily_token_limit || 200000})">ปรับ Limit</button>`,
+      }));
+      tbody.innerHTML = rows.map(r => `
+        <tr>
+          <td><strong>${esc(r.label)}</strong><div class="muted small">${esc(r.sub)}</div></td>
+          <td><span class="badge ${r.kind === 'Local' ? 'badge-info' : r.kind === 'Colab' ? 'badge-warn' : 'badge-muted'}">${r.kind}</span></td>
+          <td class="mono tabular">${Number(r.used).toLocaleString()}</td>
+          <td class="mono tabular">${Number(r.limit).toLocaleString()}</td>
+          <td style="min-width:110px;">${renderProgressRow('', `${Number(r.pct).toFixed(1)}%`, r.pct)}</td>
+          <td>${r.action}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="6" class="center muted">ยังไม่มีข้อมูลโควต้า Token</td></tr>';
+    }
+  } catch {}
+}
+
+function renderTokenMonitorChart(d) {
+  const canvas = $('chart-tokens-24h');
+  if (!canvas) return;
+  const p = getThemePalette();
+  const series = d.hourly_series || [];
+  if (state.tokensChart) state.tokensChart.destroy();
+  state.tokensChart = new Chart(canvas, {
+    type: 'bar',
+    data: {
+      labels: series.map(x => x.label),
+      datasets: [
+        { label: 'Local Tokens', data: series.map(x => Number(x.local_tokens || 0)), backgroundColor: p.blue, borderRadius: 6, stack: 'tok' },
+        { label: 'Colab Tokens', data: series.map(x => Number(x.colab_tokens || 0)), backgroundColor: p.purple, borderRadius: 6, stack: 'tok' },
+      ],
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: {
+        legend: { labels: { color: p.text, usePointStyle: true, boxWidth: 8 } },
+        tooltip: { backgroundColor: p.tooltipBg, titleColor: p.tooltipText, bodyColor: p.tooltipText, cornerRadius: 10 },
+      },
+      scales: {
+        x: { stacked: true, ticks: { color: p.text, maxTicksLimit: 8 }, grid: { display: false } },
+        y: { stacked: true, beginAtZero: true, ticks: { color: p.text }, grid: { color: p.grid } },
+      },
+    },
+  });
+}
+
+async function quickEditNodeLimit(nodeId, currentLimit) {
+  const val = prompt('กำหนด Daily Token Limit สำหรับ Node นี้:', String(currentLimit));
+  if (!val) return;
+  const num = Number(val);
+  if (!num || num < 1000) return toast('กรุณาระบุตัวเลขอย่างน้อย 1,000', 'error');
+  try {
+    await api(`/api/nodes/${nodeId}`, { method: 'PATCH', body: JSON.stringify({ daily_token_limit: num }) });
+    toast('อัปเดต Node Token Limit แล้ว', 'success');
+    loadTokenMonitor();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function quickEditKeyLimit(keyId, currentLimit) {
+  const val = prompt('กำหนด Daily Token Limit สำหรับ API Key นี้:', String(currentLimit));
+  if (!val) return;
+  const num = Number(val);
+  if (!num || num < 1000) return toast('กรุณาระบุตัวเลขอย่างน้อย 1,000', 'error');
+  try {
+    await api(`/api/keys/${keyId}`, { method: 'PATCH', body: JSON.stringify({ daily_token_limit: num }) });
+    toast('อัปเดต API Key Token Limit แล้ว', 'success');
+    loadTokenMonitor();
+    if (state.currentPage === 'keys') loadKeysPage();
+  } catch (err) { toast(err.message, 'error'); }
 }
 
 async function loadDashboardSummary() {
@@ -499,37 +622,54 @@ async function inspectLogDrawer(id) {
   }
 }
 
-// ==================== 2. Colab GPU Node Orchestrator ====================
+// ==================== 2. Colab & Local Machine Manager + Remote Inspector (v3) ====================
 async function loadNodesPage() {
   const wrap = $('nodes-page-grid');
   try {
-    const res = await api('/api/nodes');
+    const [res, tokRes] = await Promise.all([
+      api('/api/nodes'),
+      api('/api/tokens/monitor').catch(() => null),
+    ]);
     state.nodes = res.nodes || [];
+    const tokenUsageMap = {};
+    if (tokRes) {
+      [...(tokRes.local?.nodes || []), ...(tokRes.colab?.nodes || [])].forEach(x => { tokenUsageMap[x.id] = x.used_today || 0; });
+    }
     const isAdmin = state.user?.role === 'admin';
     if (!state.nodes.length) {
-      wrap.innerHTML = '<div class="bento-card glass muted small" style="grid-column:1/-1;">ยังไม่มี Colab GPU Node — กด "+ เพิ่ม Colab Node" เพื่อสร้าง Secret และ One-Click Colab Worker Script</div>';
+      wrap.innerHTML = '<div class="bento-card glass muted small" style="grid-column:1/-1;">ยังไม่มี Node — กด "+ เพิ่ม Colab Node" เพื่อสร้าง Secret และเชื่อมต่อเครื่อง Local หรือ Google Colab</div>';
       return;
     }
     wrap.innerHTML = state.nodes.map(n => {
       const vramUsed = Number(n.vram_used_mb || 0);
       const vramTotal = Math.max(1, Number(n.vram_total_mb || 15360));
       const vramPct = Math.min(100, (vramUsed / vramTotal) * 100).toFixed(1);
+      const tokUsed = Number(tokenUsageMap[n.id] || 0);
+      const tokLimit = Math.max(1, Number(n.daily_token_limit || 500000));
+      const tokPct = Math.min(100, (tokUsed / tokLimit) * 100).toFixed(1);
       const stCls = n.status === 'ONLINE' ? 'badge-success' : n.status === 'MAINTENANCE' ? 'badge-warn' : 'badge-danger';
       const isMaint = n.status === 'MAINTENANCE';
+      const isLocal = n.node_type === 'local';
       return `
         <div class="bento-card glass node-card">
           <div class="node-head">
             <div>
               <div class="node-title">${esc(n.node_name)}</div>
-              <div class="muted small">${esc(n.gpu_name || 'No GPU reported yet')}</div>
+              <div class="row-gap" style="margin-top:0.2rem;">
+                <span class="badge ${isLocal ? 'badge-info' : 'badge-warn'}">${isLocal ? 'Local PC' : 'Colab GPU'}</span>
+                <span class="badge badge-muted">${esc(n.runtime_tier || (isLocal ? 'Local PC' : 'Free T4'))}</span>
+              </div>
             </div>
             <div class="row-gap">
-              ${n.ws_connected ? '<span class="badge badge-success">WS Bridge Connected</span>' : ''}
+              ${n.ws_connected ? '<span class="badge badge-success">WS Live</span>' : ''}
               <span class="badge ${stCls}">${esc(n.status)}</span>
             </div>
           </div>
-          ${renderProgressRow('VRAM', `${vramUsed} / ${n.vram_total_mb || 0} MB (${vramPct}%)`, vramPct)}
-          <div class="muted small mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(n.tunnel_url || '')}">Tunnel: ${esc(n.tunnel_url || 'Not connected')}</div>
+          <div class="muted small">${esc(n.gpu_name || 'Waiting for hardware telemetry...')}</div>
+          ${n.google_account ? `<div class="small">Google Account: <strong class="mono">${esc(n.google_account)}</strong></div>` : ''}
+          ${(n.os_user || n.hostname) ? `<div class="muted small mono">Host: ${esc(n.os_user || 'user')}@${esc(n.hostname || '-')}</div>` : ''}
+          ${renderProgressRow('VRAM / RAM', `${vramUsed} / ${n.vram_total_mb || 0} MB (${vramPct}%)`, vramPct)}
+          ${renderProgressRow('Daily Token Limit', `${tokUsed.toLocaleString()} / ${tokLimit.toLocaleString()} (${tokPct}%)`, tokPct)}
           <div class="muted small">Models: <span class="mono">${esc(n.supported_models || '-')}</span></div>
           <div class="muted small tabular">Heartbeat: ${esc(n.last_heartbeat_at || '-')} • Latency: ${n.latency_ms || 0}ms</div>
           ${isAdmin ? `
@@ -537,12 +677,14 @@ async function loadNodesPage() {
               <label class="ios-switch-wrap">
                 <input type="checkbox" class="ios-switch-input" ${isMaint ? 'checked' : ''} onchange="toggleNodeMaintenance(${n.id}, this.checked)" />
                 <span class="ios-switch"></span>
-                <span class="ios-switch-label">Maintenance</span>
+                <span class="ios-switch-label">Maint.</span>
               </label>
               <div class="row-gap">
-                ${n.ws_connected ? `<button class="btn btn-primary btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">จัดการโมเดล</button>` : ''}
-                <button class="btn btn-ghost btn-pill btn-xs" onclick="downloadWorkerScript(${n.id})">local-llm-worker.py</button>
-                <button class="btn btn-ghost btn-pill btn-xs" onclick="pingNode(${n.id})">Test Ping</button>
+                <button class="btn btn-primary btn-pill btn-xs" onclick="openNodeInspectorModal(${n.id})">เข้าดูเครื่อง</button>
+                ${n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">โมเดล</button>` : ''}
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="openEditNodeModal(${n.id})">แก้ไข</button>
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="pingNode(${n.id})">Ping</button>
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="downloadWorkerScript(${n.id})">Worker</button>
                 <button class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteNode(${n.id})">ลบ</button>
               </div>
             </div>
@@ -550,6 +692,144 @@ async function loadNodesPage() {
         </div>
       `;
     }).join('');
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+function switchInspectTab(tab) {
+  ['sys', 'term', 'colab'].forEach(t => {
+    $(`insptab-${t}`)?.classList.toggle('active', t === tab);
+    $(`insppanel-${t}`)?.classList.toggle('hidden', t !== tab);
+  });
+}
+
+async function openNodeInspectorModal(nodeId) {
+  const n = state.nodes.find(x => x.id === nodeId);
+  if (!n) return;
+  openModal(`Remote Inspector & Terminal — ${n.node_name}`, `
+    <div class="ios-segmented sm" style="width:100%;display:grid;grid-template-columns:1fr 1fr 1fr;" role="tablist">
+      <button type="button" id="insptab-sys" class="seg-btn active" onclick="switchInspectTab('sys')">System &amp; GPU</button>
+      <button type="button" id="insptab-term" class="seg-btn" onclick="switchInspectTab('term')">Remote Terminal</button>
+      <button type="button" id="insptab-colab" class="seg-btn" onclick="switchInspectTab('colab')">Account / Colab</button>
+    </div>
+
+    <div id="insppanel-sys" class="form-stack">
+      <div class="row-gap" style="justify-content:space-between;">
+        <span class="badge ${n.ws_connected ? 'badge-success' : 'badge-danger'}">${n.ws_connected ? 'WS Bridge Connected' : 'Offline'}</span>
+        <button class="btn btn-ghost btn-pill btn-xs" onclick="runNodeInspect(${nodeId})">ตรวจสอบเครื่องใหม่</button>
+      </div>
+      <div id="insp-sys-body" class="ios-settings-group"><div class="muted small center" style="padding:1rem;">กำลังดึงข้อมูลระบบจากเครื่อง...</div></div>
+    </div>
+
+    <div id="insppanel-term" class="form-stack hidden">
+      <div class="chip-row">
+        ${['nvidia-smi', 'ollama ps', 'ollama list', 'hostname && whoami', 'df -h', 'uptime'].map(cmd =>
+          `<button type="button" class="model-chip" onclick="$('insp-cmd-input').value='${cmd}';runNodeExec(${nodeId})">${cmd}</button>`
+        ).join('')}
+      </div>
+      <form onsubmit="event.preventDefault();runNodeExec(${nodeId})" class="row-gap" style="flex-wrap:nowrap;">
+        <input type="text" id="insp-cmd-input" class="mono" placeholder="พิมพ์คำสั่ง shell เช่น ollama ps" />
+        <button type="submit" class="btn btn-primary btn-pill btn-sm" id="insp-exec-btn">Run</button>
+      </form>
+      <pre id="insp-term-out" class="term-output">$ เลือกคำสั่งด่วนด้านบนหรือพิมพ์คำสั่งเพื่อรันบนเครื่อง ${esc(n.node_name)}...</pre>
+    </div>
+
+    <div id="insppanel-colab" class="form-stack hidden">
+      <div class="ios-settings-group">
+        <div class="ios-setting-row"><span class="muted small">ประเภท Node</span><strong>${n.node_type === 'local' ? 'Local PC / Ollama' : 'Google Colab GPU'}</strong></div>
+        <div class="ios-setting-row"><span class="muted small">Google Account</span><strong class="mono">${esc(n.google_account || '-')}</strong></div>
+        <div class="ios-setting-row"><span class="muted small">Runtime Tier</span><span>${esc(n.runtime_tier || '-')}</span></div>
+        <div class="ios-setting-row"><span class="muted small">OS User / Host</span><span class="mono small">${esc(n.os_user || '-')}@${esc(n.hostname || '-')}</span></div>
+        <div class="ios-setting-row"><span class="muted small">Tunnel / Bridge</span><span class="mono small">${esc(n.tunnel_url || '-')}</span></div>
+      </div>
+      <div class="row-gap" style="justify-content:flex-end;">
+        ${n.colab_notebook_url ? `<a href="${esc(n.colab_notebook_url)}" target="_blank" rel="noopener" class="btn btn-primary btn-pill btn-sm">เปิด Colab Notebook ↗</a>` : ''}
+        <button class="btn btn-ghost btn-pill btn-sm" onclick="closeModal();openEditNodeModal(${n.id})">แก้ไขข้อมูลบัญชี</button>
+      </div>
+    </div>
+  `);
+  if (n.ws_connected) runNodeInspect(nodeId);
+  else $('insp-sys-body').innerHTML = '<div class="muted small center" style="padding:1rem;">Node ออฟไลน์ — กรุณารัน local-llm-worker.py หรือ Colab Cell เพื่อเชื่อมต่อ</div>';
+}
+
+async function runNodeInspect(nodeId) {
+  const body = $('insp-sys-body');
+  if (!body) return;
+  body.innerHTML = '<div class="muted small center" style="padding:1rem;">กำลังดึงข้อมูล Hardware &amp; Ollama...</div>';
+  try {
+    const d = await api(`/api/nodes/${nodeId}/inspect`, { method: 'POST' });
+    body.innerHTML = `
+      <div class="ios-setting-row"><span class="muted small">Hostname / User</span><span class="mono small">${esc(d.os_user || '-')}@${esc(d.hostname || '-')}</span></div>
+      <div class="ios-setting-row"><span class="muted small">OS / Python</span><span class="mono small">${esc(d.os_info || '-')} • Py ${esc(d.python_version || '-')}</span></div>
+      <div class="ios-setting-row"><span class="muted small">GPU / CPU</span><span class="mono small">${esc(d.gpu_info || '-')} (${d.cpu_cores || '-'} cores)</span></div>
+      <div class="ios-setting-row"><span class="muted small">RAM</span><span class="mono small tabular">${d.ram_used_mb || 0} / ${d.ram_total_mb || 0} MB</span></div>
+      <div class="ios-setting-row"><span class="muted small">Disk</span><span class="mono small">${esc(d.disk_info || '-')}</span></div>
+      ${d.ollama_ps ? `<div class="ios-setting-row" style="flex-direction:column;align-items:stretch;gap:0.3rem;"><span class="muted small">Ollama Active Models (ollama ps)</span><pre class="code-block wrap mono" style="font-size:0.74rem;">${esc(d.ollama_ps)}</pre></div>` : ''}
+    `;
+  } catch (err) {
+    body.innerHTML = `<div class="muted small center" style="padding:1rem;">${esc(err.message)}</div>`;
+  }
+}
+
+async function runNodeExec(nodeId) {
+  const cmd = $('insp-cmd-input')?.value.trim();
+  if (!cmd) return;
+  const btn = $('insp-exec-btn');
+  const out = $('insp-term-out');
+  btn.disabled = true;
+  out.textContent = `$ ${cmd}\nกำลังรันคำสั่ง...`;
+  try {
+    const res = await api(`/api/nodes/${nodeId}/exec`, { method: 'POST', body: JSON.stringify({ command: cmd }) });
+    const txt = [res.stdout, res.stderr].filter(Boolean).join('\n') || '(no output)';
+    out.textContent = `$ ${cmd}\n${txt}\n\n[exit=${res.exit_code} • ${res.duration_ms}ms]`;
+  } catch (err) {
+    out.textContent = `$ ${cmd}\nError: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function openEditNodeModal(nodeId) {
+  const n = state.nodes.find(x => x.id === nodeId);
+  if (!n) return;
+  openModal(`แก้ไข Node — ${n.node_name}`, `
+    <form onsubmit="submitEditNode(event, ${n.id})" class="form-stack">
+      <div class="form-grid-2">
+        <div class="field"><label>ประเภท Node</label>
+          <select id="en-type">
+            <option value="colab" ${n.node_type !== 'local' ? 'selected' : ''}>Google Colab GPU</option>
+            <option value="local" ${n.node_type === 'local' ? 'selected' : ''}>Local PC / Ollama</option>
+          </select>
+        </div>
+        <div class="field"><label>Runtime Tier</label><input type="text" id="en-tier" value="${esc(n.runtime_tier || 'Free T4')}" placeholder="Free T4 / Pro L4 / Local PC" /></div>
+      </div>
+      <div class="field"><label>Google Account (Gmail ที่ล็อกอิน Colab)</label><input type="email" id="en-gmail" class="mono" value="${esc(n.google_account || '')}" placeholder="account@gmail.com" /></div>
+      <div class="field"><label>Colab Notebook URL (ไม่บังคับ)</label><input type="text" id="en-nburl" class="mono" value="${esc(n.colab_notebook_url || '')}" placeholder="https://colab.research.google.com/drive/..." /></div>
+      <div class="form-grid-2">
+        <div class="field"><label>Daily Token Limit</label><input type="number" id="en-limit" value="${n.daily_token_limit || 500000}" min="1000" /></div>
+        <div class="field"><label>Priority</label><input type="number" id="en-prio" value="${n.priority || 10}" min="1" max="100" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-pill">บันทึกการแก้ไข</button>
+    </form>
+  `);
+}
+
+async function submitEditNode(e, nodeId) {
+  e.preventDefault();
+  try {
+    await api(`/api/nodes/${nodeId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        node_type: $('en-type').value,
+        runtime_tier: $('en-tier').value.trim(),
+        google_account: $('en-gmail').value.trim(),
+        colab_notebook_url: $('en-nburl').value.trim(),
+        daily_token_limit: Number($('en-limit').value) || 500000,
+        priority: Number($('en-prio').value) || 10,
+      }),
+    });
+    toast('อัปเดตข้อมูล Node แล้ว', 'success');
+    closeModal();
+    loadNodesPage();
   } catch (err) { toast(err.message, 'error'); }
 }
 
@@ -654,11 +934,27 @@ async function deleteNodeModel(nodeId, model) {
 }
 
 function openCreateNodeModal() {
-  openModal('เพิ่ม Google Colab GPU Node', `
+  openModal('เพิ่ม Colab GPU / Local LLM Node', `
     <form onsubmit="submitCreateNode(event)" class="form-stack">
-      <div class="field"><label>ชื่อ Node (เช่น colab-t4-worker-01)</label><input type="text" id="cn-name" class="mono" required placeholder="colab-t4-01" /></div>
-      <div class="field"><label>Priority (ตัวเลขน้อย = ถูกเลือกก่อน)</label><input type="number" id="cn-prio" value="10" min="1" max="100" /></div>
-      <button type="submit" class="btn btn-primary btn-pill">สร้าง Node &amp; รับ Colab Script</button>
+      <div class="form-grid-2">
+        <div class="field"><label>ชื่อ Node</label><input type="text" id="cn-name" class="mono" required placeholder="colab-t4-01 หรือ my-local-pc" /></div>
+        <div class="field"><label>ประเภทเครื่อง (Node Type)</label>
+          <select id="cn-type">
+            <option value="colab">Google Colab GPU</option>
+            <option value="local">Local PC / Ollama</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field"><label>Google Account (Gmail สำหรับ Colab)</label><input type="email" id="cn-gmail" class="mono" placeholder="user@gmail.com" /></div>
+        <div class="field"><label>Runtime Tier</label><input type="text" id="cn-tier" value="Free T4" placeholder="Free T4 / Pro L4 / A100 / Local PC" /></div>
+      </div>
+      <div class="field"><label>Colab Notebook URL (ไม่บังคับ)</label><input type="text" id="cn-nburl" class="mono" placeholder="https://colab.research.google.com/drive/..." /></div>
+      <div class="form-grid-2">
+        <div class="field"><label>Daily Token Limit</label><input type="number" id="cn-limit" value="500000" min="1000" /></div>
+        <div class="field"><label>Priority</label><input type="number" id="cn-prio" value="10" min="1" max="100" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-pill">สร้าง Node &amp; รับสคริปต์เชื่อมต่อ</button>
     </form>
   `);
 }
@@ -668,7 +964,15 @@ async function submitCreateNode(e) {
   try {
     const res = await api('/api/nodes', {
       method: 'POST',
-      body: JSON.stringify({ node_name: $('cn-name').value.trim(), priority: Number($('cn-prio').value) || 10 }),
+      body: JSON.stringify({
+        node_name: $('cn-name').value.trim(),
+        node_type: $('cn-type').value,
+        google_account: $('cn-gmail').value.trim(),
+        runtime_tier: $('cn-tier').value.trim(),
+        colab_notebook_url: $('cn-nburl').value.trim(),
+        daily_token_limit: Number($('cn-limit').value) || 500000,
+        priority: Number($('cn-prio').value) || 10,
+      }),
     });
     const snippet = res.colab_snippet || `# Paste into Google Colab Cell\nNODE_SECRET = "${res.node_secret}"\nGATEWAY_URL = "${window.location.origin}"`;
     openModal(`สร้าง Node สำเร็จ — เชื่อมต่อ Colab หรือ Local Ollama`, `
@@ -716,28 +1020,44 @@ async function deleteNode(id) {
   } catch (err) { toast(err.message, 'error'); }
 }
 
-// ==================== 3. API Keys & Quotas ====================
+// ==================== 3. Enhanced API Keys & Quotas (v3) ====================
 async function loadKeysPage() {
   try {
-    const res = await api('/api/keys');
+    const [res, tokRes] = await Promise.all([
+      api('/api/keys'),
+      api('/api/tokens/monitor').catch(() => null),
+    ]);
     state.keys = res.keys || [];
-    $('keys-body').innerHTML = state.keys.map(k => `
-      <tr>
-        <td><strong>${esc(k.name)}</strong></td>
-        <td class="mono small">${esc(k.key_prefix)}...</td>
-        <td><span class="badge badge-info mono">${esc(k.scopes)}</span></td>
-        <td class="mono small tabular">${k.rpm_limit} / ${k.rpd_limit}</td>
-        <td class="mono small tabular">${esc(k.last_used_at || '-')}</td>
-        <td class="mono small tabular">${esc(k.expires_at || 'Never')}</td>
-        <td>
-          <label class="ios-switch-wrap">
-            <input type="checkbox" class="ios-switch-input" ${k.is_active ? 'checked' : ''} onchange="toggleKeyActive(${k.id}, this.checked)" />
-            <span class="ios-switch"></span>
-          </label>
-        </td>
-        <td><button class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteApiKey(${k.id})">Revoke</button></td>
-      </tr>
-    `).join('') || '<tr><td colspan="8" class="center muted">ยังไม่มี API Key — กด "+ สร้าง API Key" เพื่อเริ่มต้น</td></tr>';
+    const keyTokMap = {};
+    if (tokRes?.api_keys) tokRes.api_keys.forEach(x => { keyTokMap[x.id] = x.tokens_today || 0; });
+
+    $('keys-body').innerHTML = state.keys.map(k => {
+      const tokUsed = Number(keyTokMap[k.id] || 0);
+      const tokLim = Math.max(1, Number(k.daily_token_limit || 200000));
+      const pct = Math.min(100, (tokUsed / tokLim) * 100).toFixed(1);
+      return `
+        <tr>
+          <td><strong>${esc(k.name)}</strong><div class="muted small">${esc(k.scopes)}</div></td>
+          <td class="mono small">${esc(k.key_prefix)}...</td>
+          <td>
+            <span class="badge badge-info">${esc(k.target_preference || 'auto')}</span>
+            <div class="mono small muted">${esc(k.allowed_models || '*')}</div>
+          </td>
+          <td style="min-width:140px;">${renderProgressRow(`${tokUsed.toLocaleString()} / ${tokLim.toLocaleString()}`, `${pct}%`, pct)}</td>
+          <td class="mono small tabular">${k.rpm_limit} / ${k.rpd_limit}</td>
+          <td>
+            <label class="ios-switch-wrap">
+              <input type="checkbox" class="ios-switch-input" ${k.is_active ? 'checked' : ''} onchange="toggleKeyActive(${k.id}, this.checked)" />
+              <span class="ios-switch"></span>
+            </label>
+          </td>
+          <td class="row-gap">
+            <button class="btn btn-ghost btn-pill btn-xs" onclick="openEditKeyModal(${k.id})">แก้ไข</button>
+            <button class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteApiKey(${k.id})">Revoke</button>
+          </td>
+        </tr>
+      `;
+    }).join('') || '<tr><td colspan="7" class="center muted">ยังไม่มี API Key — กด "+ สร้าง API Key" เพื่อเริ่มต้น</td></tr>';
   } catch (err) { toast(err.message, 'error'); }
 }
 
@@ -745,16 +1065,33 @@ function openCreateKeyModal() {
   openModal('สร้าง AI Gateway API Key', `
     <form onsubmit="submitCreateKey(event)" class="form-stack">
       <div class="field"><label>ชื่อ API Key</label><input type="text" id="ck-name" required placeholder="เช่น Production Chatbot App" /></div>
-      <div class="field"><label>สิทธิ์การใช้งาน (Scopes)</label>
-        <select id="ck-scopes">
-          <option value="llm,ocr">LLM + OCR (ทั้งหมด)</option>
-          <option value="llm">LLM Chat Only</option>
-          <option value="ocr">OCR Extract Only</option>
-        </select>
+      <div class="form-grid-2">
+        <div class="field"><label>สิทธิ์ (Scopes)</label>
+          <select id="ck-scopes">
+            <option value="llm,ocr">LLM + OCR</option>
+            <option value="llm">LLM Only</option>
+            <option value="ocr">OCR Only</option>
+          </select>
+        </div>
+        <div class="field"><label>Routing Preference</label>
+          <select id="ck-target">
+            <option value="auto">Auto (Best Available)</option>
+            <option value="local">Local PC Only</option>
+            <option value="colab">Colab GPU Only</option>
+          </select>
+        </div>
       </div>
       <div class="form-grid-2">
-        <div class="field"><label>Rate Limit (RPM / นาที)</label><input type="number" id="ck-rpm" value="60" min="1" max="10000" /></div>
-        <div class="field"><label>Daily Quota (RPD / วัน)</label><input type="number" id="ck-rpd" value="1000" min="1" max="1000000" /></div>
+        <div class="field"><label>Daily Token Limit</label><input type="number" id="ck-tok" value="200000" min="1000" /></div>
+        <div class="field"><label>Allowed Models (* = ทั้งหมด)</label><input type="text" id="ck-models" class="mono" value="*" placeholder="* หรือ qwen2.5:1.5b" /></div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field"><label>RPM (ต่อนาที)</label><input type="number" id="ck-rpm" value="60" min="1" /></div>
+        <div class="field"><label>RPD (ต่อวัน)</label><input type="number" id="ck-rpd" value="1000" min="1" /></div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field"><label>Allowed IPs (เว้นว่าง = ทุก IP)</label><input type="text" id="ck-ips" class="mono" placeholder="203.0.113.10" /></div>
+        <div class="field"><label>CORS Origins</label><input type="text" id="ck-origins" class="mono" value="*" /></div>
       </div>
       <div class="field"><label>อายุ Key (วัน)</label><input type="number" id="ck-exp" value="90" min="1" max="3650" /></div>
       <button type="submit" class="btn btn-primary btn-pill">สร้าง API Key</button>
@@ -770,8 +1107,13 @@ async function submitCreateKey(e) {
       body: JSON.stringify({
         name: $('ck-name').value.trim(),
         scopes: $('ck-scopes').value,
+        target_preference: $('ck-target').value,
+        daily_token_limit: Number($('ck-tok').value) || 200000,
+        allowed_models: $('ck-models').value.trim() || '*',
         rpm_limit: Number($('ck-rpm').value) || 60,
         rpd_limit: Number($('ck-rpd').value) || 1000,
+        allowed_ips: $('ck-ips').value.trim(),
+        allowed_origins: $('ck-origins').value.trim() || '*',
         expires_days: Number($('ck-exp').value) || 90,
       }),
     });
@@ -782,6 +1124,83 @@ async function submitCreateKey(e) {
     `);
     loadKeysPage();
   } catch (err) { toast(err.message, 'error'); }
+}
+
+function openEditKeyModal(keyId) {
+  const k = state.keys.find(x => x.id === keyId);
+  if (!k) return;
+  openModal(`แก้ไข API Key — ${k.name}`, `
+    <form onsubmit="submitEditKey(event, ${k.id})" class="form-stack">
+      <div class="form-grid-2">
+        <div class="field"><label>Routing Preference</label>
+          <select id="ek-target">
+            <option value="auto" ${(k.target_preference || 'auto') === 'auto' ? 'selected' : ''}>Auto</option>
+            <option value="local" ${k.target_preference === 'local' ? 'selected' : ''}>Local Only</option>
+            <option value="colab" ${k.target_preference === 'colab' ? 'selected' : ''}>Colab Only</option>
+          </select>
+        </div>
+        <div class="field"><label>Daily Token Limit</label><input type="number" id="ek-tok" value="${k.daily_token_limit || 200000}" min="1000" /></div>
+      </div>
+      <div class="field"><label>Allowed Models</label><input type="text" id="ek-models" class="mono" value="${esc(k.allowed_models || '*')}" /></div>
+      <div class="form-grid-2">
+        <div class="field"><label>RPM</label><input type="number" id="ek-rpm" value="${k.rpm_limit || 60}" min="1" /></div>
+        <div class="field"><label>RPD</label><input type="number" id="ek-rpd" value="${k.rpd_limit || 1000}" min="1" /></div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field"><label>Allowed IPs</label><input type="text" id="ek-ips" class="mono" value="${esc(k.allowed_ips || '')}" /></div>
+        <div class="field"><label>CORS Origins</label><input type="text" id="ek-origins" class="mono" value="${esc(k.allowed_origins || '*')}" /></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-pill">บันทึกการเปลี่ยนแปลง</button>
+    </form>
+  `);
+}
+
+async function submitEditKey(e, keyId) {
+  e.preventDefault();
+  try {
+    await api(`/api/keys/${keyId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        target_preference: $('ek-target').value,
+        daily_token_limit: Number($('ek-tok').value) || 200000,
+        allowed_models: $('ek-models').value.trim() || '*',
+        rpm_limit: Number($('ek-rpm').value) || 60,
+        rpd_limit: Number($('ek-rpd').value) || 1000,
+        allowed_ips: $('ek-ips').value.trim(),
+        allowed_origins: $('ek-origins').value.trim() || '*',
+      }),
+    });
+    toast('อัปเดต API Key แล้ว', 'success');
+    closeModal();
+    loadKeysPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function runExternalApiTest() {
+  const key = $('ext-test-key').value.trim();
+  const prompt = $('ext-test-prompt').value.trim();
+  if (!key) return toast('กรุณาใส่ API Key (sk-gw-...) ก่อนทดสอบ', 'error');
+  const btn = $('ext-test-btn');
+  const out = $('ext-test-out');
+  btn.disabled = true;
+  out.classList.remove('hidden');
+  out.textContent = 'กำลังส่งคำขอ...';
+  const t0 = performance.now();
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model: $('chat-model')?.value || 'qwen2.5:1.5b', messages: [{ role: 'user', content: prompt }] }),
+    });
+    const ms = Math.round(performance.now() - t0);
+    const data = await res.json();
+    $('ext-test-meta').textContent = `HTTP ${res.status} • ${ms} ms`;
+    out.textContent = JSON.stringify(data, null, 2);
+  } catch (err) {
+    out.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function toggleKeyActive(id, active) {
@@ -800,20 +1219,184 @@ async function deleteApiKey(id) {
   } catch (err) { toast(err.message, 'error'); }
 }
 
-// ==================== 4. AI Playground & Code Snippets ====================
-function switchPlaygroundTab(tab) {
-  ['chat', 'ocr', 'code'].forEach(t => {
-    $(`pgtab-${t}`).classList.toggle('active', t === tab);
-    $(`pg-panel-${t}`).classList.toggle('hidden', t !== tab);
+// ==================== 4. ChatGPT-Style AI Chatbot Workspace (v3) ====================
+function loadSavedChatThreads() {
+  try {
+    const raw = localStorage.getItem('aigw_chat_threads');
+    state.chatThreads = raw ? JSON.parse(raw) : [];
+  } catch { state.chatThreads = []; }
+  if (!state.chatThreads.length) {
+    const id = Date.now();
+    state.chatThreads = [{ id, title: 'แชทใหม่', messages: [] }];
+    state.activeChatId = id;
+  } else if (!state.activeChatId || !state.chatThreads.some(t => t.id === state.activeChatId)) {
+    state.activeChatId = state.chatThreads[0].id;
+  }
+}
+
+function saveChatThreads() {
+  try { localStorage.setItem('aigw_chat_threads', JSON.stringify(state.chatThreads.slice(0, 30))); } catch {}
+}
+
+function getActiveThread() {
+  return state.chatThreads.find(t => t.id === state.activeChatId) || state.chatThreads[0];
+}
+
+function initChatThreads() {
+  loadSavedChatThreads();
+  renderChatThreadsList();
+  renderChatStream();
+}
+
+function newChatThread() {
+  const id = Date.now();
+  state.chatThreads.unshift({ id, title: 'แชทใหม่', messages: [] });
+  state.activeChatId = id;
+  saveChatThreads();
+  renderChatThreadsList();
+  renderChatStream();
+  $('chat-input')?.focus();
+}
+
+function selectChatThread(id) {
+  state.activeChatId = id;
+  renderChatThreadsList();
+  renderChatStream();
+  $('chat-threads-sidebar')?.classList.remove('open');
+}
+
+function deleteChatThread(id) {
+  state.chatThreads = state.chatThreads.filter(t => t.id !== id);
+  if (!state.chatThreads.length) newChatThread();
+  else {
+    if (state.activeChatId === id) state.activeChatId = state.chatThreads[0].id;
+    saveChatThreads();
+    renderChatThreadsList();
+    renderChatStream();
+  }
+}
+
+function toggleChatThreads() {
+  $('chat-threads-sidebar')?.classList.toggle('open');
+}
+
+function setChatTarget(target) {
+  state.chatTarget = target;
+  document.querySelectorAll('[data-target]').forEach(b => b.classList.toggle('active', b.dataset.target === target));
+}
+
+function openChatSettingsModal() {
+  openModal('ตั้งค่า Chatbot (System Prompt & Temperature)', `
+    <div class="form-stack">
+      <div class="field">
+        <label>Temperature (<span id="cs-temp-val">${state.chatTemp}</span>)</label>
+        <input type="range" id="cs-temp" min="0" max="1.5" step="0.1" value="${state.chatTemp}" oninput="$('cs-temp-val').textContent=this.value" />
+      </div>
+      <div class="field">
+        <label>System Prompt</label>
+        <textarea id="cs-sys" rows="3" placeholder="You are a helpful Thai & English AI assistant.">${esc(state.chatSystem)}</textarea>
+      </div>
+      <button class="btn btn-primary btn-pill" onclick="saveChatSettings()">บันทึก</button>
+    </div>
+  `);
+}
+
+function saveChatSettings() {
+  state.chatTemp = Number($('cs-temp').value) || 0.7;
+  state.chatSystem = $('cs-sys').value.trim();
+  closeModal();
+  toast('บันทึกการตั้งค่าแชทแล้ว', 'success');
+}
+
+function renderChatThreadsList() {
+  const wrap = $('chat-threads-list');
+  if (!wrap) return;
+  wrap.innerHTML = state.chatThreads.map(t => `
+    <div class="chat-thread-item ${t.id === state.activeChatId ? 'active' : ''}" onclick="selectChatThread(${t.id})">
+      <span class="chat-thread-title">${esc(t.title || 'แชทใหม่')}</span>
+      <button class="chat-thread-del" onclick="event.stopPropagation();deleteChatThread(${t.id})" aria-label="ลบ">&times;</button>
+    </div>
+  `).join('');
+}
+
+// Lightweight safe Markdown renderer with fenced code block Copy button
+function renderMarkdown(raw) {
+  const codeBlocks = [];
+  let text = String(raw || '').replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push({ lang: lang || 'code', code: code.replace(/\n$/, '') });
+    return `__MDBLOCK_${idx}__`;
   });
-  if (tab === 'code') renderCodeSnippet();
+  text = esc(text);
+  text = text.replace(/`([^`\n]+)`/g, '<code class="inline-code mono">$1</code>');
+  text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+  text = text.replace(/\n/g, '<br>');
+  codeBlocks.forEach((b, idx) => {
+    const cid = `mdcode-${Date.now()}-${idx}-${Math.floor(Math.random() * 9999)}`;
+    const html = `<div class="md-code-wrap"><div class="md-code-head"><span class="mono">${esc(b.lang)}</span><button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="copyText($('${cid}').textContent,'คัดลอกโค้ดแล้ว')">Copy</button></div><pre class="mono" id="${cid}">${esc(b.code)}</pre></div>`;
+    text = text.replace(`__MDBLOCK_${idx}__`, html);
+  });
+  return text;
+}
+
+function renderChatStream() {
+  const wrap = $('chat-stream');
+  if (!wrap) return;
+  const thread = getActiveThread();
+  if (!thread || !thread.messages.length) {
+    wrap.innerHTML = `
+      <div style="margin:auto;text-align:center;max-width:460px;padding:2rem 1rem;">
+        <h3 style="margin:0 0 0.4rem;">AI Gateway Chatbot</h3>
+        <p class="muted small" style="margin:0 0 1rem;">คุยกับ Local Ollama หรือ Colab GPU ผ่าน OpenAI-Compatible API — เลือกโมเดลและโหมด Auto / Local / Colab ด้านบน</p>
+        <div class="chip-row" style="justify-content:center;">
+          <button class="model-chip" onclick="$('chat-input').value='อธิบายความต่างระหว่าง REST API และ WebSocket สั้นๆ';sendChatMessage()">REST vs WebSocket</button>
+          <button class="model-chip" onclick="$('chat-input').value='เขียนตัวอย่างโค้ด Python เรียก OpenAI SDK';sendChatMessage()">Python SDK Example</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+  wrap.innerHTML = thread.messages.map((m, idx) => {
+    const isUser = m.role === 'user';
+    return `
+      <div class="chat-msg ${isUser ? 'user' : 'assistant'}">
+        <div class="chat-msg-body">${isUser ? esc(m.content) : renderMarkdown(m.content)}</div>
+        ${!isUser ? `
+          <div class="chat-msg-foot">
+            <span class="mono tabular">${esc(m.meta || '')}</span>
+            <button class="btn btn-ghost btn-pill btn-xs" onclick="copyChatMessage(${idx})">Copy</button>
+            ${idx === thread.messages.length - 1 ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="regenerateLastReply()">Regenerate</button>` : ''}
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }).join('') + (state.chatSending ? `<div class="chat-msg assistant"><div class="chat-msg-body"><div class="typing-dots"><span></span><span></span><span></span></div></div></div>` : '');
+  wrap.scrollTop = wrap.scrollHeight;
+}
+
+function copyChatMessage(idx) {
+  const m = getActiveThread()?.messages?.[idx];
+  if (m) copyText(m.content, 'คัดลอกข้อความแล้ว');
+}
+
+function autoGrowChatInput(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(140, el.scrollHeight) + 'px';
+}
+
+function onChatInputKeydown(e) {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendChatMessage();
+  }
 }
 
 async function loadPlaygroundModels(showToast = false) {
   try {
     const res = await api('/v1/models');
     const list = res.data || [];
-    const sel = $('pg-model');
+    const sel = $('chat-model');
     if (list.length && sel) {
       const prev = sel.value;
       sel.innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
@@ -823,93 +1406,93 @@ async function loadPlaygroundModels(showToast = false) {
   } catch {}
 }
 
-function renderChatHistory() {
-  const wrap = $('pg-chat-history');
-  if (!wrap) return;
-  if (!state.chatHistory.length) {
-    wrap.innerHTML = '<div class="muted small center" style="padding:1.2rem;">เริ่มพิมพ์ข้อความด้านล่างเพื่อคุยกับ Local LLM / Colab Worker แบบ Multi-Turn</div>';
-    return;
+async function sendChatMessage(overridePrompt = null) {
+  if (state.chatSending) return;
+  const inp = $('chat-input');
+  const prompt = overridePrompt !== null ? overridePrompt : (inp?.value || '').trim();
+  if (!prompt) return;
+
+  const thread = getActiveThread();
+  if (overridePrompt === null) {
+    if (inp) { inp.value = ''; inp.style.height = 'auto'; }
+    thread.messages.push({ role: 'user', content: prompt });
+    if (thread.title === 'แชทใหม่') thread.title = prompt.slice(0, 32);
+    saveChatThreads();
+    renderChatThreadsList();
   }
-  wrap.innerHTML = state.chatHistory.map(m => `
-    <div class="chat-bubble ${m.role === 'user' ? 'user' : 'assistant'}">
-      <div>${esc(m.content)}</div>
-      ${m.meta ? `<div class="chat-meta mono">${esc(m.meta)}</div>` : ''}
-    </div>
-  `).join('');
-  wrap.scrollTop = wrap.scrollHeight;
-}
 
-function clearChatPlayground() {
-  state.chatHistory = [];
-  renderChatHistory();
-  $('pg-chat-meta').textContent = 'ล้างประวัติแชทแล้ว';
-}
-
-async function runChatPlayground() {
-  const prompt = $('pg-prompt').value.trim();
-  if (!prompt) return toast('กรุณาพิมพ์ข้อความก่อนส่ง', 'error');
-  const btn = $('pg-chat-btn');
-  btn.disabled = true;
-  $('pg-prompt').value = '';
-
-  state.chatHistory.push({ role: 'user', content: prompt });
-  renderChatHistory();
-  $('pg-chat-meta').textContent = `กำลังส่งคำขอไปยัง ${$('pg-model').value}...`;
+  state.chatSending = true;
+  if ($('chat-send-btn')) $('chat-send-btn').disabled = true;
+  renderChatStream();
+  const model = $('chat-model')?.value || 'qwen2.5:1.5b';
+  if ($('chat-status-foot')) $('chat-status-foot').textContent = `กำลังคิดคำตอบด้วย ${model} (${state.chatTarget})...`;
 
   const messages = [];
-  const sys = $('pg-system').value.trim();
-  if (sys) messages.push({ role: 'system', content: sys });
-  state.chatHistory.forEach(m => messages.push({ role: m.role, content: m.content }));
+  if (state.chatSystem) messages.push({ role: 'system', content: state.chatSystem });
+  thread.messages.forEach(m => messages.push({ role: m.role, content: m.content }));
 
   const t0 = performance.now();
   try {
     const res = await api('/v1/chat/completions', {
       method: 'POST',
       body: JSON.stringify({
-        model: $('pg-model').value,
+        model,
         messages,
-        temperature: Number($('pg-temp').value) || 0.7,
+        temperature: state.chatTemp,
+        target_node_type: state.chatTarget,
         stream: false,
       }),
     });
     const ms = Math.round(performance.now() - t0);
     const content = res.choices?.[0]?.message?.content ?? JSON.stringify(res, null, 2);
     const tokens = res.usage?.total_tokens ?? '-';
-    const meta = `${res.model || $('pg-model').value} • ${ms} ms • ${tokens} tokens`;
-    state.chatHistory.push({ role: 'assistant', content, meta });
-    renderChatHistory();
-    $('pg-chat-meta').textContent = `สำเร็จ • ${meta}`;
+    const meta = `${res.model || model} • ${tokens} tokens • ${ms} ms`;
+    thread.messages.push({ role: 'assistant', content, meta });
+    saveChatThreads();
+    if ($('chat-status-foot')) $('chat-status-foot').textContent = `ตอบกลับสำเร็จ • ${meta}`;
   } catch (err) {
-    state.chatHistory.push({ role: 'assistant', content: `Error: ${err.message}` });
-    renderChatHistory();
-    $('pg-chat-meta').textContent = `ไม่สำเร็จ: ${err.message}`;
+    thread.messages.push({ role: 'assistant', content: `เกิดข้อผิดพลาด: ${err.message}`, meta: 'error' });
+    if ($('chat-status-foot')) $('chat-status-foot').textContent = `ผิดพลาด: ${err.message}`;
     toast(err.message, 'error');
   } finally {
-    btn.disabled = false;
-    $('pg-prompt').focus();
+    state.chatSending = false;
+    if ($('chat-send-btn')) $('chat-send-btn').disabled = false;
+    renderChatStream();
+    inp?.focus();
   }
 }
 
-async function runOcrPlayground() {
-  const inp = $('pg-ocr-file');
-  if (!inp.files || !inp.files.length) return toast('กรุณาเลือกไฟล์รูปภาพหรือ PDF ก่อน', 'error');
+function regenerateLastReply() {
+  const thread = getActiveThread();
+  if (!thread || thread.messages.length < 2) return;
+  if (thread.messages[thread.messages.length - 1].role === 'assistant') {
+    thread.messages.pop();
+  }
+  const lastUser = thread.messages[thread.messages.length - 1];
+  if (lastUser && lastUser.role === 'user') {
+    sendChatMessage(lastUser.content);
+  }
+}
+
+async function handleChatOcrAttach(input) {
+  const file = input.files?.[0];
+  if (!file) return;
   const fd = new FormData();
-  fd.append('file', inp.files[0]);
-  const btn = $('pg-ocr-btn');
-  btn.disabled = true;
-  $('pg-ocr-meta').textContent = 'กำลังสกัดข้อความ OCR...';
-  const t0 = performance.now();
+  fd.append('file', file);
+  toast(`กำลังสกัดข้อความ OCR จาก ${file.name}...`, 'info');
   try {
     const res = await api('/v1/ocr/extract', { method: 'POST', body: fd });
-    const ms = Math.round(performance.now() - t0);
-    $('pg-ocr-meta').textContent = `สำเร็จ • ${ms} ms`;
-    $('pg-ocr-output').textContent = typeof res === 'string' ? res : JSON.stringify(res, null, 2);
+    const extracted = res.text || JSON.stringify(res, null, 2);
+    const thread = getActiveThread();
+    thread.messages.push({ role: 'user', content: `[OCR: ${file.name}]` });
+    thread.messages.push({ role: 'assistant', content: extracted, meta: 'OCR Extractor' });
+    saveChatThreads();
+    renderChatStream();
+    toast('สกัดข้อความ OCR สำเร็จ', 'success');
   } catch (err) {
-    $('pg-ocr-meta').textContent = `ไม่สำเร็จ: ${err.message}`;
-    $('pg-ocr-output').textContent = err.message;
     toast(err.message, 'error');
   } finally {
-    btn.disabled = false;
+    input.value = '';
   }
 }
 

@@ -10,7 +10,12 @@ from app.database import db_session, get_all_settings, now_str
 _RR_COUNTER = 0
 
 
-def generate_colab_worker_snippet(node_name: str, node_secret: str, gateway_url: str = PUBLIC_GATEWAY_URL) -> str:
+def generate_colab_worker_snippet(
+    node_name: str,
+    node_secret: str,
+    gateway_url: str = PUBLIC_GATEWAY_URL,
+    google_account: str = "",
+) -> str:
     """Return a ready-to-run Google Colab cell that starts a local AI worker + Cloudflare Quick Tunnel + heartbeat."""
     gw = (gateway_url or PUBLIC_GATEWAY_URL).rstrip("/")
     return f'''# ============================================================
@@ -20,12 +25,14 @@ def generate_colab_worker_snippet(node_name: str, node_secret: str, gateway_url:
 !pip -q install fastapi uvicorn httpx nest-asyncio
 !wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared
 
-import os, re, time, json, subprocess, threading, httpx, uvicorn, nest_asyncio
+import os, re, time, json, getpass, socket, subprocess, threading, httpx, uvicorn, nest_asyncio
 from fastapi import FastAPI, Request
 
 GATEWAY_URL = "{gw}"
 NODE_NAME = "{node_name}"
 NODE_SECRET = "{node_secret}"
+NODE_TYPE = "colab"
+GOOGLE_ACCOUNT = "{google_account}"
 SUPPORTED_MODELS = "qwen2.5-7b,llama-3.1-8b,typhoon-ocr"
 LOCAL_PORT = 8000
 
@@ -91,6 +98,10 @@ def heartbeat_loop():
                     "vram_total_mb": v_total,
                     "supported_models": SUPPORTED_MODELS,
                     "uptime_seconds": int(time.time() - STARTED_AT),
+                    "node_type": NODE_TYPE,
+                    "google_account": GOOGLE_ACCOUNT,
+                    "os_user": getpass.getuser(),
+                    "hostname": socket.gethostname(),
                 }},
                 timeout=10.0,
             )
@@ -104,8 +115,12 @@ uvicorn.run(app, host="127.0.0.1", port=LOCAL_PORT)
 '''
 
 
-def select_online_nodes(model_name: str = "", require_ocr: bool = False) -> list[dict[str, Any]]:
-    """Return ONLINE Colab nodes ordered by configured load-balancing strategy."""
+def select_online_nodes(
+    model_name: str = "",
+    require_ocr: bool = False,
+    target_type: str = "auto",
+) -> list[dict[str, Any]]:
+    """Return ONLINE Colab/Local nodes ordered by configured load-balancing strategy."""
     global _RR_COUNTER
     settings = get_all_settings()
     strategy = (settings.get("lb_strategy") or "least_latency").strip().lower()
@@ -117,6 +132,12 @@ def select_online_nodes(model_name: str = "", require_ocr: bool = False) -> list
     nodes = [dict(r) for r in rows]
     if not nodes:
         return []
+
+    tt = (target_type or "auto").strip().lower()
+    if tt in ("local", "colab"):
+        nodes = [n for n in nodes if str(n.get("node_type") or "colab").lower() == tt]
+        if not nodes:
+            return []
 
     if require_ocr:
         ocr_nodes = [n for n in nodes if "ocr" in str(n.get("supported_models") or "").lower()]

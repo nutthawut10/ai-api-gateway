@@ -327,11 +327,45 @@ MYSQL_DDL_STATEMENTS: list[str] = [
 ]
 
 
+def _migrate_v3_columns(conn: Any) -> None:
+    """Idempotently add v3 columns to colab_nodes and api_keys on both MySQL and SQLite."""
+    migrations = {
+        "colab_nodes": [
+            ("node_type", "VARCHAR(16) NOT NULL DEFAULT 'colab'", "TEXT NOT NULL DEFAULT 'colab'"),
+            ("google_account", "VARCHAR(160) NOT NULL DEFAULT ''", "TEXT NOT NULL DEFAULT ''"),
+            ("colab_notebook_url", "TEXT NULL", "TEXT NOT NULL DEFAULT ''"),
+            ("runtime_tier", "VARCHAR(64) NOT NULL DEFAULT 'Free T4'", "TEXT NOT NULL DEFAULT 'Free T4'"),
+            ("daily_token_limit", "BIGINT NOT NULL DEFAULT 500000", "INTEGER NOT NULL DEFAULT 500000"),
+            ("os_user", "VARCHAR(100) NOT NULL DEFAULT ''", "TEXT NOT NULL DEFAULT ''"),
+            ("hostname", "VARCHAR(120) NOT NULL DEFAULT ''", "TEXT NOT NULL DEFAULT ''"),
+        ],
+        "api_keys": [
+            ("daily_token_limit", "BIGINT NOT NULL DEFAULT 200000", "INTEGER NOT NULL DEFAULT 200000"),
+            ("allowed_models", "VARCHAR(500) NOT NULL DEFAULT '*'", "TEXT NOT NULL DEFAULT '*'"),
+            ("target_preference", "VARCHAR(16) NOT NULL DEFAULT 'auto'", "TEXT NOT NULL DEFAULT 'auto'"),
+            ("allowed_ips", "VARCHAR(500) NOT NULL DEFAULT ''", "TEXT NOT NULL DEFAULT ''"),
+            ("allowed_origins", "VARCHAR(500) NOT NULL DEFAULT '*'", "TEXT NOT NULL DEFAULT '*'"),
+        ],
+    }
+    for tbl, cols in migrations.items():
+        if STORAGE_ENGINE == "mysql":
+            existing = {r["Field"] for r in conn.execute(f"SHOW COLUMNS FROM `{tbl}`").fetchall()}
+            for col_name, mysql_def, _ in cols:
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE `{tbl}` ADD COLUMN `{col_name}` {mysql_def}")
+        else:
+            existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            for col_name, _, sqlite_def in cols:
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {sqlite_def}")
+
+
 def init_db() -> None:
     with db_session() as conn:
         if STORAGE_ENGINE == "mysql":
             for ddl in MYSQL_DDL_STATEMENTS:
                 conn.execute(ddl)
+            _migrate_v3_columns(conn)
             ts = now_str()
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
@@ -424,6 +458,7 @@ def init_db() -> None:
                 );
                 """
             )
+            _migrate_v3_columns(conn)
             ts = now_str()
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(

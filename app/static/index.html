@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=2" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -105,6 +105,10 @@
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>
             <span>Monitor Dashboard</span>
           </button>
+          <button class="nav-item" data-page="chat" onclick="navigate('chat')">
+            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+            <span>AI Chatbot</span>
+          </button>
           <button class="nav-item" data-page="nodes" onclick="navigate('nodes')">
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span>
             <span>Colab &amp; Local LLM</span>
@@ -112,10 +116,6 @@
           <button class="nav-item" data-page="keys" onclick="navigate('keys')">
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/><path d="m16 7 2 2"/></svg></span>
             <span>API Keys &amp; Quota</span>
-          </button>
-          <button class="nav-item" data-page="playground" onclick="navigate('playground')">
-            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>
-            <span>AI Playground</span>
           </button>
           <button class="nav-item" data-page="settings" onclick="navigate('settings')">
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></span>
@@ -228,6 +228,25 @@
             </div>
           </div>
 
+          <!-- Local vs Colab Token Limit Monitor Bento Card (v3) -->
+          <div class="bento-card glass">
+            <div class="card-head wrap-head">
+              <div>
+                <h3>Token Limit Monitor (Local LLM vs Colab GPU)</h3>
+                <p class="muted small">ติดตามโควต้า Token รายวันและย้อนหลัง 30 วัน แยกฝั่ง Local PC และ Google Colab (+07)</p>
+              </div>
+              <button class="btn btn-ghost btn-pill btn-sm" onclick="loadTokenMonitor()">รีเฟรชโควต้า</button>
+            </div>
+            <div class="token-split-grid" id="token-split-cards"></div>
+            <div class="chart-box" style="height:190px;margin-top:0.9rem;"><canvas id="chart-tokens-24h"></canvas></div>
+            <div class="table-wrap" style="margin-top:0.85rem;">
+              <table class="data-table">
+                <thead><tr><th>แหล่งที่มา (Node / Key)</th><th>ประเภท</th><th>ใช้ไปวันนี้</th><th>Limit รายวัน</th><th>สัดส่วน</th><th>จัดการ</th></tr></thead>
+                <tbody id="token-breakdown-body"><tr><td colspan="6" class="center muted">กำลังโหลด...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
           <!-- Colab GPU Node Live Cards -->
           <div class="bento-card glass">
             <div class="card-head wrap-head">
@@ -311,85 +330,90 @@
           <div class="bento-card glass">
             <div class="table-wrap">
               <table class="data-table">
-                <thead><tr><th>ชื่อ Key</th><th>Prefix</th><th>Scopes</th><th>RPM / RPD</th><th>ใช้ล่าสุด (+07)</th><th>หมดอายุ</th><th>Active</th><th>จัดการ</th></tr></thead>
-                <tbody id="keys-body"><tr><td colspan="8" class="center muted">กำลังโหลด...</td></tr></tbody>
+                <thead><tr><th>ชื่อ Key</th><th>Prefix</th><th>Routing &amp; Models</th><th>Token Quota (วันนี้)</th><th>RPM / RPD</th><th>Active</th><th>จัดการ</th></tr></thead>
+                <tbody id="keys-body"><tr><td colspan="7" class="center muted">กำลังโหลด...</td></tr></tbody>
               </table>
             </div>
           </div>
-        </section>
 
-        <!-- PAGE 4: AI PLAYGROUND & SNIPPETS -->
-        <section id="page-playground" class="page hidden">
-          <div class="page-head">
-            <div>
-              <h2>AI Playground &amp; Integration Snippets</h2>
-              <p class="muted small">ทดสอบยิง OpenAI-Compatible Chat Completions, OCR Extractor และคัดลอกโค้ดเชื่อมต่อ</p>
-            </div>
-            <div class="ios-segmented sm" role="tablist">
-              <button class="seg-btn active" id="pgtab-chat" onclick="switchPlaygroundTab('chat')">Chat LLM</button>
-              <button class="seg-btn" id="pgtab-ocr" onclick="switchPlaygroundTab('ocr')">OCR Extractor</button>
-              <button class="seg-btn" id="pgtab-code" onclick="switchPlaygroundTab('code')">Code Snippets</button>
-            </div>
-          </div>
-
-          <!-- Chat LLM Panel (Multi-Turn) -->
-          <div id="pg-panel-chat" class="bento-card glass form-stack">
-            <div class="form-grid-2">
-              <div class="field">
-                <div class="row-gap" style="justify-content:space-between;">
-                  <label for="pg-model">Model (Auto-synced from Online Nodes)</label>
-                  <button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="loadPlaygroundModels(true)">รีเฟรชโมเดล</button>
-                </div>
-                <select id="pg-model"><option value="llama3">llama3 (Default)</option></select>
-              </div>
-              <div class="field">
-                <label for="pg-temp">Temperature (<span id="pg-temp-val">0.7</span>)</label>
-                <input type="range" id="pg-temp" min="0" max="1.5" step="0.1" value="0.7" oninput="$('pg-temp-val').textContent=this.value" />
-              </div>
-            </div>
-            <div class="field">
-              <label for="pg-system">System Prompt (ไม่บังคับ)</label>
-              <input type="text" id="pg-system" placeholder="You are a helpful AI assistant." />
-            </div>
-            <div id="pg-chat-history" class="chat-history">
-              <div class="muted small center" style="padding:1.2rem;">เริ่มพิมพ์ข้อความด้านล่างเพื่อคุยกับ Local LLM / Colab Worker แบบ Multi-Turn</div>
-            </div>
-            <div class="field">
-              <textarea id="pg-prompt" rows="3" placeholder="พิมพ์ข้อความที่นี่... (กด Ctrl+Enter เพื่อส่ง)" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();runChatPlayground();}"></textarea>
-            </div>
-            <div class="row-gap" style="justify-content:space-between;">
-              <span class="muted small tabular" id="pg-chat-meta">พร้อมทดสอบ</span>
-              <div class="row-gap">
-                <button type="button" class="btn btn-ghost btn-pill btn-sm" onclick="clearChatPlayground()">ล้างแชท</button>
-                <button type="button" class="btn btn-primary btn-pill" id="pg-chat-btn" onclick="runChatPlayground()">ส่งข้อความ (Send)</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- OCR Extractor Panel -->
-          <div id="pg-panel-ocr" class="bento-card glass form-stack hidden">
-            <div class="field">
-              <label for="pg-ocr-file">อัปโหลดไฟล์รูปภาพหรือ PDF (JPG, PNG, WEBP, PDF)</label>
-              <input type="file" id="pg-ocr-file" accept="image/*,.pdf" />
-            </div>
-            <div class="row-gap" style="justify-content:space-between;">
-              <span class="muted small tabular" id="pg-ocr-meta">รองรับการส่งต่อให้ Colab OCR Node</span>
-              <button class="btn btn-primary btn-pill" id="pg-ocr-btn" onclick="runOcrPlayground()">สกัดข้อความ (Extract OCR)</button>
-            </div>
-            <pre class="code-block wrap mono" id="pg-ocr-output">ผลลัพธ์ OCR จะแสดงที่นี่...</pre>
-          </div>
-
-          <!-- Code Snippets Panel -->
-          <div id="pg-panel-code" class="bento-card glass form-stack hidden">
+          <!-- Quick External API Tester & Code Snippets (v3) -->
+          <div class="bento-card glass form-stack">
             <div class="card-head wrap-head" style="margin-bottom:0;">
+              <div>
+                <h3>External API Quick Tester &amp; Integration Snippets</h3>
+                <p class="muted small">ทดสอบยิงด้วย <code>Bearer sk-gw-...</code> หรือคัดลอกโค้ดไปใช้ในแอปภายนอก</p>
+              </div>
               <div class="ios-segmented sm" role="tablist">
                 <button class="seg-btn active" id="snip-curl" onclick="switchSnippetLang('curl')">cURL</button>
-                <button class="seg-btn" id="snip-python" onclick="switchSnippetLang('python')">Python (OpenAI SDK)</button>
+                <button class="seg-btn" id="snip-python" onclick="switchSnippetLang('python')">Python SDK</button>
                 <button class="seg-btn" id="snip-js" onclick="switchSnippetLang('js')">JavaScript</button>
               </div>
-              <button class="btn btn-ghost btn-pill btn-sm" onclick="copyText($('pg-snippet-pre').textContent, 'คัดลอกโค้ดแล้ว')">คัดลอกโค้ด</button>
             </div>
+            <div class="form-grid-2">
+              <div class="field"><label>API Key (sk-gw-...)</label><input type="password" id="ext-test-key" class="mono" placeholder="sk-gw-..." /></div>
+              <div class="field"><label>Prompt ทดสอบ</label><input type="text" id="ext-test-prompt" value="สวัสดี แนะนำตัวสั้นๆ 1 ประโยค" /></div>
+            </div>
+            <div class="row-gap" style="justify-content:space-between;">
+              <span class="muted small tabular" id="ext-test-meta">พร้อมทดสอบ External API</span>
+              <div class="row-gap">
+                <button class="btn btn-ghost btn-pill btn-sm" onclick="copyText($('pg-snippet-pre').textContent, 'คัดลอกโค้ดแล้ว')">คัดลอกโค้ด</button>
+                <button class="btn btn-primary btn-pill btn-sm" id="ext-test-btn" onclick="runExternalApiTest()">ยิงทดสอบ API</button>
+              </div>
+            </div>
+            <pre class="code-block wrap mono hidden" id="ext-test-out"></pre>
             <pre class="code-block mono" id="pg-snippet-pre"></pre>
+          </div>
+        </section>
+
+        <!-- PAGE 4: CHATGPT-STYLE AI CHATBOT WORKSPACE (v3) -->
+        <section id="page-chat" class="page hidden">
+          <div class="chatgpt-shell bento-card glass">
+            <!-- Left Chat History Sidebar -->
+            <aside id="chat-threads-sidebar" class="chat-threads-sidebar">
+              <div class="chat-threads-head">
+                <button class="btn btn-primary btn-pill btn-sm btn-full" onclick="newChatThread()">+ แชทใหม่</button>
+              </div>
+              <div id="chat-threads-list" class="chat-threads-list"></div>
+            </aside>
+
+            <!-- Main Chat Area -->
+            <div class="chat-workspace">
+              <div class="chat-topbar">
+                <div class="row-gap">
+                  <button class="icon-btn" onclick="toggleChatThreads()" title="ประวัติแชท" aria-label="ประวัติแชท">
+                    <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+                  </button>
+                  <select id="chat-model" class="input-sm mono" aria-label="เลือกโมเดล" style="max-width:190px;"><option value="qwen2.5:1.5b">qwen2.5:1.5b</option></select>
+                  <button class="icon-btn" onclick="loadPlaygroundModels(true)" title="รีเฟรชโมเดล" style="width:30px;height:30px;">
+                    <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+                  </button>
+                </div>
+                <div class="row-gap">
+                  <div class="ios-segmented sm" role="tablist" aria-label="เลือก Node เป้าหมาย">
+                    <button class="seg-btn active" data-target="auto" onclick="setChatTarget('auto')">Auto</button>
+                    <button class="seg-btn" data-target="local" onclick="setChatTarget('local')">Local</button>
+                    <button class="seg-btn" data-target="colab" onclick="setChatTarget('colab')">Colab</button>
+                  </div>
+                  <button class="btn btn-ghost btn-pill btn-xs" onclick="openChatSettingsModal()">ตั้งค่า Prompt</button>
+                </div>
+              </div>
+
+              <!-- Centered ChatGPT Stream -->
+              <div id="chat-stream" class="chat-stream"></div>
+
+              <!-- Floating Pill Composer -->
+              <div class="chat-composer-wrap">
+                <div class="chat-composer">
+                  <input type="file" id="chat-ocr-file" accept="image/*,.pdf" class="hidden" onchange="handleChatOcrAttach(this)" />
+                  <button class="icon-btn" onclick="$('chat-ocr-file').click()" title="แนบรูป/PDF เพื่อสกัด OCR" aria-label="แนบไฟล์ OCR">
+                    <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                  </button>
+                  <textarea id="chat-input" class="chat-input" rows="1" placeholder="พิมพ์ข้อความถาม AI... (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)" oninput="autoGrowChatInput(this)" onkeydown="onChatInputKeydown(event)"></textarea>
+                  <button class="btn btn-primary btn-pill btn-sm" id="chat-send-btn" onclick="sendChatMessage()">ส่ง</button>
+                </div>
+                <div class="chat-composer-foot muted small tabular" id="chat-status-foot">พร้อมคุยกับ AI Gateway</div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -484,9 +508,9 @@
           <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/></svg></span>
           <small>Keys</small>
         </button>
-        <button class="bnav-item" data-page="playground" onclick="navigate('playground')">
-          <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>
-          <small>Play</small>
+        <button class="bnav-item" data-page="chat" onclick="navigate('chat')">
+          <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+          <small>Chat</small>
         </button>
         <button class="bnav-item" data-page="settings" onclick="navigate('settings')">
           <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83"/></svg></span>
@@ -523,6 +547,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

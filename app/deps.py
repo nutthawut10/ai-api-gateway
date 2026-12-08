@@ -97,12 +97,31 @@ def resolve_gateway_caller(request: Request, required_scope: Optional[str] = Non
             if required_scope and required_scope.lower() not in scopes:
                 raise HTTPException(status_code=403, detail=f"API key does not include '{required_scope}' scope")
 
+            allowed_ips = [x.strip() for x in str(rec.get("allowed_ips") or "").split(",") if x.strip()]
+            client_ip = get_client_ip(request)
+            if allowed_ips and client_ip not in allowed_ips:
+                raise HTTPException(status_code=403, detail=f"IP {client_ip} is not allowed for this API key")
+
             rpm_limit = int(rec.get("rpm_limit") or 60)
             rpd_limit = int(rec.get("rpd_limit") or 1000)
             if not rate_limiter.check(f"key_rpm:{rec['id']}", limit=rpm_limit, window_seconds=60):
                 raise HTTPException(status_code=429, detail=f"Rate limit exceeded ({rpm_limit} requests/min)")
             if not rate_limiter.check(f"key_rpd:{rec['id']}", limit=rpd_limit, window_seconds=86400):
                 raise HTTPException(status_code=429, detail=f"Daily quota exceeded ({rpd_limit} requests/day)")
+
+            daily_token_limit = int(rec.get("daily_token_limit") or 0)
+            if daily_token_limit > 0:
+                today_start = now_dt().replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+                tok_row = conn.execute(
+                    "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS used FROM request_logs WHERE api_key_id=? AND created_at >= ?",
+                    (rec["id"], today_start),
+                ).fetchone()
+                used_today = int((tok_row or {}).get("used") or 0) if isinstance(tok_row, dict) else int(tok_row["used"] or 0)
+                if used_today >= daily_token_limit:
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"Daily token limit exceeded ({used_today:,} / {daily_token_limit:,} tokens)",
+                    )
 
             conn.execute("UPDATE api_keys SET last_used_at=? WHERE id=?", (now_str(), rec["id"]))
 
@@ -111,6 +130,9 @@ def resolve_gateway_caller(request: Request, required_scope: Optional[str] = Non
             "api_key_id": rec["id"],
             "user_id": rec["user_id"],
             "scopes": scopes,
+            "allowed_models": str(rec.get("allowed_models") or "*"),
+            "target_preference": str(rec.get("target_preference") or "auto"),
+            "allowed_origins": str(rec.get("allowed_origins") or "*"),
             "api_key": rec,
         }
 
@@ -124,6 +146,9 @@ def resolve_gateway_caller(request: Request, required_scope: Optional[str] = Non
                 "api_key_id": None,
                 "user_id": user["id"],
                 "scopes": {"llm", "ocr"},
+                "allowed_models": "*",
+                "target_preference": "auto",
+                "allowed_origins": "*",
                 "user": user,
             }
 

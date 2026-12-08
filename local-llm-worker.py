@@ -13,10 +13,13 @@ Quick Start:
 import asyncio
 import base64
 import ctypes
+import getpass
 import json
 import logging
 import os
 import platform
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -34,6 +37,8 @@ log = logging.getLogger("local-llm-worker")
 GATEWAY_WS_URL = os.environ.get("GATEWAY_WS_URL", "wss://ai.nutthawut.dev/internal/nodes/ws").strip()
 NODE_SECRET = os.environ.get("NODE_SECRET", "").strip()
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+NODE_TYPE = os.environ.get("NODE_TYPE", "local").strip().lower() or "local"
+GOOGLE_ACCOUNT = os.environ.get("GOOGLE_ACCOUNT", "").strip()
 STARTED_AT = time.time()
 
 
@@ -222,6 +227,70 @@ async def handle_command(client: httpx.AsyncClient, action: str, payload: dict[s
         resp.raise_for_status()
         return resp.json()
 
+    if action == "inspect_system":
+        gpu_name, mem_used, mem_total = await asyncio.to_thread(collect_hardware_telemetry)
+        disk_info = {}
+        try:
+            du = shutil.disk_usage(os.path.abspath(os.sep))
+            disk_info = {
+                "used_gb": round(du.used / (1024 ** 3), 2),
+                "total_gb": round(du.total / (1024 ** 3), 2),
+                "percent": round((du.used / max(du.total, 1)) * 100.0, 1),
+            }
+        except Exception:
+            pass
+        ollama_ps: list[dict[str, Any]] = []
+        try:
+            ps_resp = await client.get(f"{OLLAMA_URL}/api/ps", timeout=5.0)
+            if ps_resp.status_code == 200:
+                ps_data = ps_resp.json()
+                ollama_ps = ps_data.get("models") if isinstance(ps_data, dict) else []
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "hostname": socket.gethostname(),
+            "os_user": getpass.getuser(),
+            "os_info": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "gpu_info": gpu_name,
+            "cpu_cores": os.cpu_count() or 1,
+            "ram_used_mb": mem_used,
+            "ram_total_mb": mem_total,
+            "disk_info": disk_info,
+            "ollama_ps": ollama_ps,
+            "python_version": platform.python_version(),
+            "google_account": GOOGLE_ACCOUNT,
+            "node_type": NODE_TYPE,
+            "uptime_seconds": int(time.time() - STARTED_AT),
+        }
+
+    if action == "exec_cmd":
+        cmd = str(payload.get("command") or "").strip()
+        if not cmd:
+            raise ValueError("Missing command")
+        t0 = time.perf_counter()
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise TimeoutError("Command timed out after 30s")
+        max_out = 16 * 1024
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": int(proc.returncode or 0),
+            "stdout": (stdout_b or b"")[:max_out].decode("utf-8", errors="replace"),
+            "stderr": (stderr_b or b"")[:max_out].decode("utf-8", errors="replace"),
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+
     if action == "ocr_extract":
         models = await fetch_ollama_models(client)
         vision = next(
@@ -274,6 +343,10 @@ async def send_heartbeat(ws: Any, client: httpx.AsyncClient) -> None:
                 "vram_total_mb": mem_total,
                 "supported_models": models_csv,
                 "uptime_seconds": int(time.time() - STARTED_AT),
+                "node_type": NODE_TYPE,
+                "google_account": GOOGLE_ACCOUNT,
+                "os_user": getpass.getuser(),
+                "hostname": socket.gethostname(),
             },
             ensure_ascii=False,
         )
