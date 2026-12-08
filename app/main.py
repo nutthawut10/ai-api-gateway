@@ -2371,10 +2371,11 @@ async def v1_audio_transcriptions(request: Request, response: Response):
         _WHISPER_ACTIVE_NODES[safe_jid] = nid
         t0 = time.perf_counter()
 
-        # Launch asynchronously on Colab via nohup so exec_cmd finishes in <1s (never hits 30s exec_cmd timeout!)
+        # Launch asynchronously on Colab via nohup with CUDA 12 libcublas/cudnn paths exported!
         launch_cmd = (
+            "CUDA_LIBS=$(python3 -c \"import glob; print(':'.join(sorted(set(glob.glob('/usr/local/lib/python*/dist-packages/nvidia/*/lib') + ['/usr/local/lib/ollama/cuda_v12']))))\"); "
             f"curl -sS '{runner_url}' -o /tmp/whisper_job_{safe_jid}.py && "
-            f"nohup python3 /tmp/whisper_job_{safe_jid}.py '{stage_url}' '{ext}' '{language}' '{callback_url}' "
+            f"LD_LIBRARY_PATH=\"$CUDA_LIBS:$LD_LIBRARY_PATH\" nohup python3 /tmp/whisper_job_{safe_jid}.py '{stage_url}' '{ext}' '{language}' '{callback_url}' "
             f">/tmp/whisper_job_{safe_jid}.log 2>&1 </dev/null & echo LAUNCHED"
         )
         launch_res = await node_ws_registry.call(nid, "exec_cmd", {"command": launch_cmd}, timeout=25.0)
