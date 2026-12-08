@@ -1,13 +1,95 @@
+from pathlib import Path
 import json
 import time
 from typing import Any, AsyncIterator, Optional
 
 import httpx
 
-from app.config import PUBLIC_GATEWAY_URL
+from app.config import BASE_DIR, PUBLIC_GATEWAY_URL
 from app.database import db_session, get_all_settings, now_str
 
 _RR_COUNTER = 0
+
+
+def generate_colab_notebook_json(
+    node_name: str,
+    google_account: str = "",
+    gateway_ws_url: str = "wss://ai.nutthawut.dev/internal/nodes/ws",
+    default_model: str = "qwen2.5:7b",
+) -> str:
+    """Build a valid, 1-click ready-to-run Google Colab .ipynb notebook with Ollama + full WS worker."""
+    worker_file = BASE_DIR / "local-llm-worker.py"
+    worker_src = worker_file.read_text(encoding="utf-8") if worker_file.exists() else ""
+    # Strip CLI __main__ block so Colab runs `await run_worker()` natively on its existing event loop
+    if 'if __name__ == "__main__":' in worker_src:
+        worker_src = worker_src.split('if __name__ == "__main__":')[0].rstrip()
+
+    cell1_md = [
+        f"# AI API Gateway — Google Colab GPU Worker (`{node_name}`)\n",
+        "\n",
+        f"- **Gateway**: `{PUBLIC_GATEWAY_URL}`\n",
+        f"- **Google Account**: `{google_account or 'Any'}`\n",
+        "- **Capabilities**: `chat_completions`, `list_models`, `pull_model`, `delete_model`, `warmup_model`, `inspect_system`, `exec_cmd`, `list_files`, `read_file`\n",
+        "\n",
+        "### Quick Start\n",
+        "1. Select **Runtime -> Change runtime type -> T4 / L4 / A100 GPU**.\n",
+        "2. Run **Cell 2** to install Ollama & pull the default model.\n",
+        "3. Paste your `NODE_SECRET` (`ndsec_...`) in **Cell 3** and run it to connect live to `https://ai.nutthawut.dev`!\n",
+    ]
+
+    cell2_code = [
+        "# Cell 2: Install Ollama + WebSocket Worker dependencies & pull default model\n",
+        "!curl -fsSL https://ollama.com/install.sh | sh\n",
+        "!pip -q install websockets httpx\n",
+        "import subprocess, time\n",
+        "subprocess.Popen(['ollama', 'serve'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n",
+        "time.sleep(3)\n",
+        f"!ollama pull {default_model}\n",
+        "!ollama list\n",
+    ]
+
+    cell3_header = (
+        "# Cell 3: Configure & launch Outbound WebSocket Worker -> AI API Gateway\n"
+        "import os\n"
+        f'os.environ["GATEWAY_WS_URL"] = "{gateway_ws_url}"\n'
+        'os.environ["NODE_SECRET"] = "PASTE_YOUR_NODE_SECRET_HERE"  # <-- Paste ndsec_... from AI Gateway\n'
+        'os.environ["NODE_TYPE"] = "colab"\n'
+        f'os.environ["GOOGLE_ACCOUNT"] = "{google_account}"\n'
+        'os.environ["OLLAMA_URL"] = "http://127.0.0.1:11434"\n\n'
+    )
+    cell3_full = cell3_header + worker_src + "\n\n# Run worker on Colab's active asyncio event loop\nawait run_worker()\n"
+
+    nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "colab": {
+                "name": f"colab-{node_name}.ipynb",
+                "provenance": [],
+                "gpuType": "T4",
+            },
+            "kernelspec": {
+                "name": "python3",
+                "display_name": "Python 3",
+            },
+            "language_info": {
+                "name": "python",
+            },
+            "accelerator": "GPU",
+        },
+        "cells": [
+            {"cell_type": "markdown", "metadata": {}, "source": cell1_md},
+            {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": cell2_code},
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": [line + "\n" for line in cell3_full.splitlines()],
+            },
+        ],
+    }
+    return json.dumps(nb, ensure_ascii=False, indent=2)
 
 
 def generate_colab_worker_snippet(

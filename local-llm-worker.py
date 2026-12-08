@@ -13,10 +13,12 @@ Quick Start:
 import asyncio
 import base64
 import ctypes
+from datetime import datetime
 import getpass
 import json
 import logging
 import os
+from pathlib import Path
 import platform
 import shutil
 import socket
@@ -290,6 +292,106 @@ async def handle_command(client: httpx.AsyncClient, action: str, payload: dict[s
             "stderr": (stderr_b or b"")[:max_out].decode("utf-8", errors="replace"),
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
+
+    if action == "list_files":
+        raw_path = str(payload.get("path") or "").strip()
+        if not raw_path:
+            target = Path("/content") if Path("/content").is_dir() else Path.cwd()
+        elif raw_path in ("~", "HOME"):
+            target = Path.home()
+        else:
+            target = Path(os.path.expanduser(raw_path))
+        target = target.resolve()
+        if not target.exists():
+            raise ValueError(f"ไม่พบโฟลเดอร์: {target}")
+        if not target.is_dir():
+            target = target.parent
+
+        entries: list[dict[str, Any]] = []
+        try:
+            for item in target.iterdir():
+                try:
+                    st = item.stat()
+                    is_dir = item.is_dir()
+                    entries.append(
+                        {
+                            "name": item.name,
+                            "path": str(item),
+                            "is_dir": is_dir,
+                            "size": 0 if is_dir else int(st.st_size),
+                            "modified": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                    )
+                except Exception:
+                    continue
+        except PermissionError as e:
+            raise PermissionError(f"ไม่มีสิทธิ์เข้าถึงโฟลเดอร์: {target}") from e
+
+        entries.sort(key=lambda e: (0 if e["is_dir"] else 1, e["name"].lower()))
+        return {
+            "ok": True,
+            "path": str(target),
+            "parent": str(target.parent),
+            "entries": entries[:300],
+        }
+
+    if action == "read_file":
+        raw_path = str(payload.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("กรุณาระบุ path ของไฟล์")
+        fpath = Path(os.path.expanduser(raw_path)).resolve()
+        if not fpath.exists() or not fpath.is_file():
+            raise ValueError(f"ไม่พบไฟล์: {fpath}")
+        max_bytes = 200 * 1024
+        size = int(fpath.stat().st_size)
+        raw = fpath.read_bytes()[:max_bytes]
+        content = raw.decode("utf-8", errors="replace")
+        if size > max_bytes:
+            content += f"\n\n... [truncated at 200 KB of {size:,} bytes]"
+
+        ext = fpath.suffix.lower()
+        lang_map = {
+            ".py": "python",
+            ".js": "javascript",
+            ".mjs": "javascript",
+            ".ts": "typescript",
+            ".tsx": "typescript",
+            ".jsx": "javascript",
+            ".html": "html",
+            ".css": "css",
+            ".json": "json",
+            ".ipynb": "jupyter",
+            ".sql": "sql",
+            ".sh": "bash",
+            ".ps1": "powershell",
+            ".md": "markdown",
+            ".yml": "yaml",
+            ".yaml": "yaml",
+            ".env": "dotenv",
+            ".txt": "text",
+        }
+        res: dict[str, Any] = {
+            "ok": True,
+            "path": str(fpath),
+            "name": fpath.name,
+            "size": size,
+            "language": lang_map.get(ext, "text"),
+            "content": content,
+        }
+        if ext == ".ipynb":
+            try:
+                nb = json.loads(fpath.read_bytes()[:2 * 1024 * 1024].decode("utf-8", errors="replace"))
+                cells_out = []
+                for c in nb.get("cells") or []:
+                    if not isinstance(c, dict):
+                        continue
+                    src = c.get("source", "")
+                    src_str = "".join(src) if isinstance(src, list) else str(src)
+                    cells_out.append({"cell_type": str(c.get("cell_type") or "code"), "source": src_str})
+                res["cells"] = cells_out
+            except Exception:
+                pass
+        return res
 
     if action == "ocr_extract":
         models = await fetch_ollama_models(client)

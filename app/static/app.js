@@ -138,10 +138,32 @@ function toggleSidebar(open) {
   $('sidebar-backdrop').classList.toggle('hidden', !open);
 }
 
-function openModal(title, html) {
+function openModal(title, html, wide = false) {
   $('modal-title').textContent = title;
   $('modal-body').innerHTML = html;
+  const box = $('modal-overlay').querySelector('.modal');
+  if (box) box.classList.toggle('modal-wide', Boolean(wide));
   $('modal-overlay').classList.remove('hidden');
+}
+
+function formatFileSize(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1048576) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / 1048576).toFixed(1)} MB`;
+}
+
+function buildColabAuthUrl(node) {
+  let url = (node?.colab_notebook_url || '').trim() || 'https://colab.research.google.com/';
+  const email = (node?.google_account || '').trim();
+  if (email && !url.includes('authuser=')) {
+    url += (url.includes('?') ? '&' : '?') + `authuser=${encodeURIComponent(email)}`;
+  }
+  return url;
+}
+
+function downloadColabNotebook(id) {
+  window.open(`/api/nodes/${id}/colab-notebook`, '_blank');
 }
 
 function closeModal() { $('modal-overlay').classList.add('hidden'); }
@@ -680,11 +702,13 @@ async function loadNodesPage() {
                 <span class="ios-switch-label">Maint.</span>
               </label>
               <div class="row-gap">
-                <button class="btn btn-primary btn-pill btn-xs" onclick="openNodeInspectorModal(${n.id})">เข้าดูเครื่อง</button>
+                ${!isLocal ? `<a href="${esc(buildColabAuthUrl(n))}" target="_blank" rel="noopener" class="btn btn-primary btn-pill btn-xs">เปิด Google Colab ↗</a>` : ''}
+                <button class="btn ${isLocal ? 'btn-primary' : 'btn-ghost'} btn-pill btn-xs" onclick="openNodeInspectorModal(${n.id})">เข้าดูเครื่อง</button>
                 ${n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">โมเดล</button>` : ''}
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="downloadColabNotebook(${n.id})">.ipynb</button>
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="downloadWorkerScript(${n.id})">Worker</button>
                 <button class="btn btn-ghost btn-pill btn-xs" onclick="openEditNodeModal(${n.id})">แก้ไข</button>
                 <button class="btn btn-ghost btn-pill btn-xs" onclick="pingNode(${n.id})">Ping</button>
-                <button class="btn btn-ghost btn-pill btn-xs" onclick="downloadWorkerScript(${n.id})">Worker</button>
                 <button class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteNode(${n.id})">ลบ</button>
               </div>
             </div>
@@ -695,23 +719,34 @@ async function loadNodesPage() {
   } catch (err) { toast(err.message, 'error'); }
 }
 
-function switchInspectTab(tab) {
-  ['sys', 'term', 'colab'].forEach(t => {
+function switchInspectTab(tab, nodeId = null) {
+  ['sys', 'files', 'term', 'colab'].forEach(t => {
     $(`insptab-${t}`)?.classList.toggle('active', t === tab);
     $(`insppanel-${t}`)?.classList.toggle('hidden', t !== tab);
   });
+  if (tab === 'files' && nodeId && !state.fsLoadedForNode) {
+    loadNodeFiles(nodeId, '');
+  }
 }
 
 async function openNodeInspectorModal(nodeId) {
   const n = state.nodes.find(x => x.id === nodeId);
   if (!n) return;
-  openModal(`Remote Inspector & Terminal — ${n.node_name}`, `
-    <div class="ios-segmented sm" style="width:100%;display:grid;grid-template-columns:1fr 1fr 1fr;" role="tablist">
-      <button type="button" id="insptab-sys" class="seg-btn active" onclick="switchInspectTab('sys')">System &amp; GPU</button>
-      <button type="button" id="insptab-term" class="seg-btn" onclick="switchInspectTab('term')">Remote Terminal</button>
-      <button type="button" id="insptab-colab" class="seg-btn" onclick="switchInspectTab('colab')">Account / Colab</button>
+  state.fsLoadedForNode = false;
+  state.fsCurrentPath = '';
+  state.fsParentPath = '';
+  state.fsLastContent = '';
+  const colabUrl = buildColabAuthUrl(n);
+
+  openModal(`Remote Inspector & Source Code — ${n.node_name}`, `
+    <div class="ios-segmented sm" style="width:100%;display:grid;grid-template-columns:repeat(4,1fr);" role="tablist">
+      <button type="button" id="insptab-sys" class="seg-btn active" onclick="switchInspectTab('sys', ${nodeId})">System &amp; GPU</button>
+      <button type="button" id="insptab-files" class="seg-btn" onclick="switchInspectTab('files', ${nodeId})">Source Code</button>
+      <button type="button" id="insptab-term" class="seg-btn" onclick="switchInspectTab('term', ${nodeId})">Terminal</button>
+      <button type="button" id="insptab-colab" class="seg-btn" onclick="switchInspectTab('colab', ${nodeId})">Account / Colab</button>
     </div>
 
+    <!-- Tab 1: System & GPU -->
     <div id="insppanel-sys" class="form-stack">
       <div class="row-gap" style="justify-content:space-between;">
         <span class="badge ${n.ws_connected ? 'badge-success' : 'badge-danger'}">${n.ws_connected ? 'WS Bridge Connected' : 'Offline'}</span>
@@ -720,6 +755,35 @@ async function openNodeInspectorModal(nodeId) {
       <div id="insp-sys-body" class="ios-settings-group"><div class="muted small center" style="padding:1rem;">กำลังดึงข้อมูลระบบจากเครื่อง...</div></div>
     </div>
 
+    <!-- Tab 2: Remote Source Code & File Explorer (v4) -->
+    <div id="insppanel-files" class="form-stack hidden">
+      <div class="row-gap" style="justify-content:space-between;">
+        <div class="row-gap" style="flex:1;min-width:0;">
+          <button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="loadNodeFiles(${nodeId}, state.fsParentPath)">↑ ขึ้นโฟลเดอร์บน</button>
+          <span id="fs-path-label" class="mono small muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">-</span>
+        </div>
+        <div class="chip-row">
+          <button type="button" class="model-chip" onclick="loadNodeFiles(${nodeId}, '/content')">/content</button>
+          <button type="button" class="model-chip" onclick="loadNodeFiles(${nodeId}, '~')">Home</button>
+          <button type="button" class="model-chip" onclick="loadNodeFiles(${nodeId}, '')">App Dir</button>
+        </div>
+      </div>
+      <div class="fs-split">
+        <div id="fs-tree" class="fs-tree"><div class="muted small center" style="padding:1.2rem;">เลือกโฟลเดอร์เพื่อดูไฟล์</div></div>
+        <div id="fs-viewer" class="fs-viewer">
+          <div class="fs-viewer-head">
+            <span id="fs-file-title" class="mono small">เลือกไฟล์ทางซ้ายเพื่อดูซอร์สโค้ดหรือ Colab Notebook (.ipynb)</span>
+            <div class="row-gap">
+              <span id="fs-file-lang" class="badge badge-muted hidden">-</span>
+              <button type="button" id="fs-copy-btn" class="btn btn-ghost btn-pill btn-xs hidden" onclick="copyText(state.fsLastContent, 'คัดลอกซอร์สโค้ดแล้ว')">Copy Code</button>
+            </div>
+          </div>
+          <div id="fs-file-body" class="muted small center" style="padding:2rem 1rem;">รองรับไฟล์ .py, .ipynb, .json, .js, .sh, .md, .txt สูงสุด 200 KB</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 3: Remote Terminal -->
     <div id="insppanel-term" class="form-stack hidden">
       <div class="chip-row">
         ${['nvidia-smi', 'ollama ps', 'ollama list', 'hostname && whoami', 'df -h', 'uptime'].map(cmd =>
@@ -733,6 +797,7 @@ async function openNodeInspectorModal(nodeId) {
       <pre id="insp-term-out" class="term-output">$ เลือกคำสั่งด่วนด้านบนหรือพิมพ์คำสั่งเพื่อรันบนเครื่อง ${esc(n.node_name)}...</pre>
     </div>
 
+    <!-- Tab 4: Account / Colab -->
     <div id="insppanel-colab" class="form-stack hidden">
       <div class="ios-settings-group">
         <div class="ios-setting-row"><span class="muted small">ประเภท Node</span><strong>${n.node_type === 'local' ? 'Local PC / Ollama' : 'Google Colab GPU'}</strong></div>
@@ -742,13 +807,79 @@ async function openNodeInspectorModal(nodeId) {
         <div class="ios-setting-row"><span class="muted small">Tunnel / Bridge</span><span class="mono small">${esc(n.tunnel_url || '-')}</span></div>
       </div>
       <div class="row-gap" style="justify-content:flex-end;">
-        ${n.colab_notebook_url ? `<a href="${esc(n.colab_notebook_url)}" target="_blank" rel="noopener" class="btn btn-primary btn-pill btn-sm">เปิด Colab Notebook ↗</a>` : ''}
+        <button class="btn btn-ghost btn-pill btn-sm" onclick="downloadColabNotebook(${n.id})">ดาวน์โหลด .ipynb</button>
+        <a href="${esc(colabUrl)}" target="_blank" rel="noopener" class="btn btn-primary btn-pill btn-sm">เปิด Google Colab ↗</a>
         <button class="btn btn-ghost btn-pill btn-sm" onclick="closeModal();openEditNodeModal(${n.id})">แก้ไขข้อมูลบัญชี</button>
       </div>
     </div>
-  `);
+  `, true);
   if (n.ws_connected) runNodeInspect(nodeId);
-  else $('insp-sys-body').innerHTML = '<div class="muted small center" style="padding:1rem;">Node ออฟไลน์ — กรุณารัน local-llm-worker.py หรือ Colab Cell เพื่อเชื่อมต่อ</div>';
+  else $('insp-sys-body').innerHTML = '<div class="muted small center" style="padding:1rem;">Node ออฟไลน์ — กรุณารัน local-llm-worker.py หรือ Colab Notebook เพื่อเชื่อมต่อ</div>';
+}
+
+async function loadNodeFiles(nodeId, path = '') {
+  const tree = $('fs-tree');
+  if (!tree) return;
+  tree.innerHTML = '<div class="muted small center" style="padding:1.2rem;">กำลังโหลดรายการไฟล์...</div>';
+  try {
+    const res = await api(`/api/nodes/${nodeId}/files/list`, {
+      method: 'POST',
+      body: JSON.stringify({ path: path || '' }),
+    });
+    state.fsLoadedForNode = true;
+    state.fsCurrentPath = res.path || '';
+    state.fsParentPath = res.parent || res.path || '';
+    if ($('fs-path-label')) $('fs-path-label').textContent = state.fsCurrentPath;
+    const entries = res.entries || [];
+    tree.innerHTML = entries.map(ent => `
+      <button type="button" class="fs-entry" onclick='${ent.is_dir ? `loadNodeFiles(${nodeId}, ${JSON.stringify(ent.path)})` : `readNodeFile(${nodeId}, ${JSON.stringify(ent.path)}, this)`}'>
+        <span class="fs-entry-name mono">${ent.is_dir ? '▸ ' : ''}${esc(ent.name)}${ent.is_dir ? '/' : ''}</span>
+        <span class="muted small tabular">${ent.is_dir ? 'DIR' : formatFileSize(ent.size)}</span>
+      </button>
+    `).join('') || '<div class="muted small center" style="padding:1.2rem;">โฟลเดอร์ว่าง</div>';
+  } catch (err) {
+    tree.innerHTML = `<div class="small center" style="padding:1rem;color:var(--ios-red);">${esc(err.message)}</div>`;
+  }
+}
+
+async function readNodeFile(nodeId, path, btnEl = null) {
+  document.querySelectorAll('#fs-tree .fs-entry').forEach(el => el.classList.remove('active'));
+  if (btnEl) btnEl.classList.add('active');
+  const body = $('fs-file-body');
+  if (!body) return;
+  body.innerHTML = '<div class="muted small center" style="padding:1.5rem;">กำลังอ่านไฟล์...</div>';
+  try {
+    const res = await api(`/api/nodes/${nodeId}/files/read`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    });
+    state.fsLastContent = res.content || '';
+    if ($('fs-file-title')) $('fs-file-title').textContent = res.name || path;
+    if ($('fs-file-lang')) {
+      $('fs-file-lang').textContent = `${res.language || 'text'} • ${formatFileSize(res.size)}`;
+      $('fs-file-lang').classList.remove('hidden');
+    }
+    if ($('fs-copy-btn')) $('fs-copy-btn').classList.remove('hidden');
+
+    if (Array.isArray(res.cells) && res.cells.length > 0) {
+      body.innerHTML = `<div class="nb-cells-list">${res.cells.map((c, idx) => `
+        <div class="nb-cell">
+          <div class="nb-cell-head">
+            <span class="mono">Cell [${idx + 1}] • ${esc(c.cell_type)}</span>
+            <button type="button" class="btn btn-ghost btn-pill btn-xs" onclick='copyText(${JSON.stringify(c.source || '')}, "คัดลอก Cell แล้ว")'>Copy</button>
+          </div>
+          <pre class="mono">${esc(c.source || '')}</pre>
+        </div>
+      `).join('')}</div>`;
+    } else {
+      const lines = (res.content || '').split('\n');
+      body.innerHTML = `<div class="fs-code-scroll">${lines.map((ln, idx) =>
+        `<div class="code-line"><span class="code-ln">${idx + 1}</span><span class="code-txt">${esc(ln)}</span></div>`
+      ).join('')}</div>`;
+    }
+  } catch (err) {
+    body.innerHTML = `<div class="small center" style="padding:1.5rem;color:var(--ios-red);">${esc(err.message)}</div>`;
+  }
 }
 
 async function runNodeInspect(nodeId) {

@@ -47,6 +47,7 @@ from app.deps import get_client_ip, get_current_user, require_admin, resolve_gat
 from app.monitor import check_apps_health, send_alert_webhook
 from app.proxy import (
     call_gemini_fallback,
+    generate_colab_notebook_json,
     generate_colab_worker_snippet,
     log_gateway_request,
     select_online_nodes,
@@ -259,6 +260,14 @@ class NodeModelActionIn(BaseModel):
 
 class NodeExecIn(BaseModel):
     command: str = Field(..., min_length=1, max_length=1000)
+
+
+class NodeFileListIn(BaseModel):
+    path: str = Field("", max_length=500)
+
+
+class NodeFileReadIn(BaseModel):
+    path: str = Field(..., min_length=1, max_length=500)
 
 
 class NodeHeartbeatIn(BaseModel):
@@ -1068,6 +1077,49 @@ def download_local_worker_script(node_id: int, _: dict[str, Any] = Depends(requi
         media_type="text/x-python; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="local-llm-worker.py"'},
     )
+
+
+@app.get("/api/nodes/{node_id}/colab-notebook")
+def download_colab_notebook(node_id: int, request: Request, _: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
+    node = dict(row)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(node["node_name"])).strip("-") or f"node-{node_id}"
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "ai.nutthawut.dev"
+    scheme = "wss" if (request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https") else "ws"
+    ws_url = f"{scheme}://{host}/internal/nodes/ws" if "nutthawut.dev" in host else "wss://ai.nutthawut.dev/internal/nodes/ws"
+    nb_json = generate_colab_notebook_json(
+        node_name=node["node_name"],
+        google_account=str(node.get("google_account") or ""),
+        gateway_ws_url=ws_url,
+    )
+    return Response(
+        content=nb_json,
+        media_type="application/x-ipynb+json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="colab-{safe_name}.ipynb"'},
+    )
+
+
+@app.post("/api/nodes/{node_id}/files/list")
+async def list_node_files(node_id: int, payload: NodeFileListIn, _: dict[str, Any] = Depends(require_admin)):
+    if not node_ws_registry.is_online(node_id):
+        raise HTTPException(status_code=400, detail="Node นี้ไม่ได้เชื่อมต่อผ่าน WebSocket (Offline)")
+    try:
+        return await node_ws_registry.call(node_id, "list_files", {"path": payload.path}, timeout=20.0)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"ไม่สามารถเปิดดูรายการไฟล์ได้: {e}")
+
+
+@app.post("/api/nodes/{node_id}/files/read")
+async def read_node_file(node_id: int, payload: NodeFileReadIn, _: dict[str, Any] = Depends(require_admin)):
+    if not node_ws_registry.is_online(node_id):
+        raise HTTPException(status_code=400, detail="Node นี้ไม่ได้เชื่อมต่อผ่าน WebSocket (Offline)")
+    try:
+        return await node_ws_registry.call(node_id, "read_file", {"path": payload.path}, timeout=20.0)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"ไม่สามารถอ่านไฟล์ได้: {e}")
 
 
 @app.post("/api/nodes/{node_id}/inspect")
