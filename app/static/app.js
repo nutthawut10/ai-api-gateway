@@ -1865,6 +1865,19 @@ async function loadSettingsPage() {
     $('set-wh-url').value = s.alert_webhook_url || '';
     $('set-fallback').checked = String(s.fallback_enabled) === 'true' || s.fallback_enabled === true;
     $('set-retention').value = s.retention_days || 30;
+    if ($('set-groq-enabled')) {
+      $('set-groq-enabled').checked = String(s.groq_enabled) === '1' || String(s.groq_enabled) === 'true' || s.groq_enabled === true;
+    }
+    if ($('set-groq-key')) $('set-groq-key').value = '';
+    if ($('set-groq-key-status')) {
+      $('set-groq-key-status').textContent = s.has_groq_api_key
+        ? (s.groq_api_key_masked || 'ตั้งค่าแล้ว')
+        : 'ยังไม่ได้ตั้งค่า';
+    }
+    if ($('set-llm-provider')) $('set-llm-provider').value = s.llm_provider || 'auto';
+    if ($('set-whisper-provider')) $('set-whisper-provider').value = s.whisper_provider || 'auto';
+    if ($('set-groq-llm-model')) $('set-groq-llm-model').value = s.groq_llm_model || 'llama-3.3-70b-versatile';
+    if ($('set-groq-whisper-model')) $('set-groq-whisper-model').value = s.groq_whisper_model || 'whisper-large-v3-turbo';
   } catch {}
 
   if (state.user?.role === 'admin') {
@@ -1891,13 +1904,36 @@ async function saveGatewaySettings() {
     alert_webhook_url: $('set-wh-url').value.trim(),
     fallback_enabled: $('set-fallback').checked,
     retention_days: Number($('set-retention').value) || 30,
+    groq_enabled: $('set-groq-enabled')?.checked ? '1' : '0',
+    llm_provider: $('set-llm-provider')?.value || 'auto',
+    whisper_provider: $('set-whisper-provider')?.value || 'auto',
+    groq_llm_model: ($('set-groq-llm-model')?.value || '').trim() || 'llama-3.3-70b-versatile',
+    groq_whisper_model: $('set-groq-whisper-model')?.value || 'whisper-large-v3-turbo',
   };
   const fbKey = $('set-fallback-key').value.trim();
   if (fbKey) payload.fallback_api_key = fbKey;
+  const groqKey = ($('set-groq-key')?.value || '').trim();
+  if (groqKey) payload.groq_api_key = groqKey;
   try {
     await api('/api/admin/settings', { method: 'PATCH', body: JSON.stringify(payload) });
     toast('บันทึกการตั้งค่าเรียบร้อย', 'success');
+    loadSettingsPage();
   } catch (err) { toast(err.message, 'error'); }
+}
+
+async function testGroqConnection() {
+  const payload = {};
+  const groqKey = ($('set-groq-key')?.value || '').trim();
+  if (groqKey) payload.groq_api_key = groqKey;
+  toast('กำลังทดสอบการเชื่อมต่อ Groq Cloud...', 'info');
+  try {
+    const res = await api('/api/admin/test-groq', { method: 'POST', body: JSON.stringify(payload) });
+    const count = res.models_count != null ? `${res.models_count} โมเดล` : 'เชื่อมต่อแล้ว';
+    const ms = res.latency_ms != null ? `${Math.round(res.latency_ms)} ms` : '';
+    toast(`Groq Cloud พร้อมใช้งาน (${count}${ms ? ', ' + ms : ''})`, 'success');
+  } catch (err) {
+    toast(`ทดสอบ Groq ไม่สำเร็จ: ${err.message}`, 'error');
+  }
 }
 
 async function testAlertWebhook() {

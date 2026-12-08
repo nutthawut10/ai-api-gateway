@@ -6,11 +6,13 @@ import json
 import logging
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import time
 from typing import Any, Optional
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
@@ -328,6 +330,17 @@ class SettingsUpdateIn(BaseModel):
     fallback_provider: Optional[str] = None
     fallback_api_key: Optional[str] = None
     retention_days: Optional[int] = Field(None, ge=1, le=365)
+    groq_api_key: Optional[str] = None
+    groq_enabled: Optional[Any] = None
+    groq_llm_model: Optional[str] = None
+    groq_whisper_model: Optional[str] = None
+    llm_provider: Optional[str] = None
+    whisper_provider: Optional[str] = None
+
+
+class TestGroqIn(BaseModel):
+    groq_api_key: Optional[str] = None
+    groq_llm_model: Optional[str] = None
 
 
 class TestWebhookIn(BaseModel):
@@ -1751,6 +1764,119 @@ async def v1_cors_preflight(path: str, request: Request):
     )
 
 
+GROQ_API_BASE = "https://api.groq.com/openai/v1"
+GROQ_THAI_WHISPER_PROMPT = (
+    "บันทึกการประชุมภาษาไทย สวัสดีครับทุกท่าน วันนี้เป็นการประชุมหารือเรื่องโครงการ "
+    "การดำเนินงาน พลังงาน เชื้อเพลิง งบประมาณ และสรุปผลการพิจารณา"
+)
+
+
+def _mask_secret(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 10:
+        return "***"
+    return f"{s[:6]}...{s[-4:]}"
+
+
+def _is_truthy_setting(val: Any) -> bool:
+    return str(val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _get_groq_config() -> dict[str, Any]:
+    s = get_all_settings()
+    key = (s.get("groq_api_key") or "").strip()
+    enabled = _is_truthy_setting(s.get("groq_enabled", "0"))
+    llm_model = (s.get("groq_llm_model") or "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    whisper_model = (s.get("groq_whisper_model") or "whisper-large-v3-turbo").strip() or "whisper-large-v3-turbo"
+    llm_provider = (s.get("llm_provider") or "auto").strip().lower()
+    if llm_provider not in ("auto", "groq", "colab", "local"):
+        llm_provider = "auto"
+    whisper_provider = (s.get("whisper_provider") or "auto").strip().lower()
+    if whisper_provider not in ("auto", "groq", "colab"):
+        whisper_provider = "auto"
+    return {
+        "api_key": key,
+        "enabled": enabled,
+        "llm_model": llm_model,
+        "whisper_model": whisper_model,
+        "llm_provider": llm_provider,
+        "whisper_provider": whisper_provider,
+    }
+
+
+def _clean_whisper_text(txt: str, prev_txt: str = "") -> str:
+    s = re.sub(r"\s+", " ", (txt or "")).strip()
+    if not s:
+        return ""
+    for _ in range(3):
+        s2 = re.sub(r"(.{2,25}?)\1{2,}", r"\1", s)
+        if s2 == s:
+            break
+        s = s2
+    words = s.split(" ")
+    dedup: list[str] = []
+    for w in words:
+        if not dedup or w != dedup[-1]:
+            dedup.append(w)
+    s = " ".join(dedup).strip()
+    if not s:
+        return ""
+    compact = s.replace(" ", "")
+    if len(compact) >= 18 and (len(set(compact)) / float(len(compact))) < 0.16:
+        return ""
+    if prev_txt and s == prev_txt:
+        return ""
+    return s
+
+
+def _should_route_llm_to_groq(groq_cfg: dict[str, Any], model_name: str, has_online_nodes: bool) -> bool:
+    if not (groq_cfg["enabled"] and groq_cfg["api_key"]):
+        return False
+    prov = groq_cfg["llm_provider"]
+    if prov == "groq":
+        return True
+    ml = (model_name or "").strip().lower()
+    if ml.startswith(("llama-3.", "qwen/", "openai/gpt-oss", "groq/")):
+        return True
+    if prov == "auto" and not has_online_nodes:
+        return True
+    return False
+
+
+async def _call_groq_chat(
+    body: dict[str, Any],
+    groq_key: str,
+    default_model: str,
+    force_model_map: bool = False,
+) -> tuple[int, dict[str, Any], str]:
+    payload = dict(body)
+    payload.pop("options", None)
+    payload.pop("target_node_type", None)
+    payload["stream"] = False
+    raw_model = str(payload.get("model") or default_model).strip()
+    if raw_model.lower().startswith("groq/"):
+        raw_model = raw_model[5:].strip()
+    if force_model_map and not raw_model.lower().startswith(("llama-3.", "qwen/", "openai/gpt-oss", "mixtral", "gemma")):
+        raw_model = default_model
+    elif raw_model.lower() in ("qwen2.5:7b", "qwen2.5-7b", "qwen2.5:1.5b", "qwen2.5:14b"):
+        raw_model = default_model
+    payload["model"] = raw_model or default_model
+
+    headers = {
+        "Authorization": f"Bearer {groq_key}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=12.0), follow_redirects=True) as client:
+        resp = await client.post(f"{GROQ_API_BASE}/chat/completions", headers=headers, json=payload)
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"error": {"message": resp.text[:500]}}
+    return resp.status_code, data, payload["model"]
+
+
 @app.get("/v1/models")
 async def v1_models(request: Request, response: Response):
     response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
@@ -1762,6 +1888,11 @@ async def v1_models(request: Request, response: Response):
             ms = m.strip()
             if ms and ms not in models_set:
                 models_set.append(ms)
+    groq_cfg = _get_groq_config()
+    if groq_cfg["enabled"] and groq_cfg["api_key"]:
+        for gm in ("llama-3.3-70b-versatile", "qwen/qwen3-32b", "llama-3.1-8b-instant"):
+            if gm not in models_set:
+                models_set.append(gm)
     if not models_set:
         models_set = ["qwen2.5-7b", "llama-3.1-8b", "typhoon-ocr"]
     now_ts = int(time.time())
@@ -1808,6 +1939,59 @@ async def v1_chat_completions(request: Request, response: Response):
     target_type = key_pref if key_pref in ("local", "colab") else (req_pref if req_pref in ("local", "colab") else "auto")
 
     nodes = select_online_nodes(model_name=model_name, target_type=target_type)
+    groq_cfg = _get_groq_config()
+    if _should_route_llm_to_groq(groq_cfg, model_name, has_online_nodes=bool(nodes)):
+        t0 = time.perf_counter()
+        try:
+            sc, data, used_model = await _call_groq_chat(
+                body,
+                groq_key=groq_cfg["api_key"],
+                default_model=groq_cfg["llm_model"],
+                force_model_map=(groq_cfg["llm_provider"] == "groq"),
+            )
+            lat = (time.perf_counter() - t0) * 1000.0
+            usage = data.get("usage") if isinstance(data, dict) else {}
+            log_gateway_request(
+                api_key_id=caller["api_key_id"],
+                user_id=caller["user_id"],
+                node_id=None,
+                endpoint="/v1/chat/completions",
+                model_name=f"groq:{used_model}",
+                status_code=sc,
+                latency_ms=lat,
+                prompt_tokens=int((usage or {}).get("prompt_tokens") or 0),
+                completion_tokens=int((usage or {}).get("completion_tokens") or 0),
+                request_preview=req_preview,
+                response_preview=json.dumps(data, ensure_ascii=False)[:1000],
+                error_message="" if sc < 400 else str(data.get("error") or "")[:500],
+                client_ip=ip,
+            )
+            if sc < 500 or not nodes or groq_cfg["llm_provider"] == "groq":
+                return JSONResponse(
+                    status_code=sc,
+                    content=data,
+                    headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+                )
+        except Exception as groq_exc:
+            if not nodes or groq_cfg["llm_provider"] == "groq":
+                log_gateway_request(
+                    api_key_id=caller["api_key_id"],
+                    user_id=caller["user_id"],
+                    node_id=None,
+                    endpoint="/v1/chat/completions",
+                    model_name=f"groq:{model_name}",
+                    status_code=502,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    request_preview=req_preview,
+                    error_message=str(groq_exc)[:500],
+                    client_ip=ip,
+                )
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"Groq Cloud error: {groq_exc}", "type": "bad_gateway"}},
+                    headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+                )
+
     if not nodes:
         settings = get_all_settings()
         if settings.get("fallback_enabled") == "true" and settings.get("fallback_api_key"):
@@ -2535,6 +2719,204 @@ async def v1_cancel_audio_transcription(job_id: str, request: Request):
     return {"ok": True, "job_id": safe_jid, "killed_on_worker": killed}
 
 
+async def _transcribe_via_groq(
+    staged_path: Path,
+    ext: str,
+    language: str,
+    safe_jid: str,
+    groq_key: str,
+    groq_whisper_model: str,
+    filename: str,
+    size_bytes: int,
+) -> dict[str, Any]:
+    chunk_dir = Path(tempfile.gettempdir()) / f"groq_chunks_{safe_jid}_{uuid.uuid4().hex[:6]}"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    chunk_pattern = str(chunk_dir / f"groq_chunk_{safe_jid}_%03d.mp3")
+    t0 = time.perf_counter()
+
+    _WHISPER_LIVE_JOBS[safe_jid] = {
+        "job_id": safe_jid,
+        "filename": filename,
+        "size_bytes": size_bytes,
+        "language": language,
+        "worker_name": "Groq Cloud LPU",
+        "gpu_name": "Groq LPU",
+        "status": "running",
+        "phase": "กำลังแปลงและแบ่งไฟล์เสียงเป็น 10 นาที MP3 (ffmpeg)...",
+        "progress_pct": 8,
+        "processed_sec": 0.0,
+        "duration_sec": 0.0,
+        "segments_count": 0,
+        "latest_text": "",
+        "device": "groq-lpu",
+        "model": groq_whisper_model,
+        "started_ts": time.time(),
+        "elapsed_sec": 0.0,
+        "started_at": now_str(),
+        "updated_at": now_str(),
+    }
+
+    try:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(staged_path),
+            "-vn",
+            "-af",
+            "highpass=f=80,lowpass=f=7600,loudnorm=I=-16:TP=-1.5:LRA=11",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-b:a",
+            "64k",
+            "-f",
+            "segment",
+            "-segment_time",
+            "600",
+            chunk_pattern,
+        ]
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=600,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or b"").decode("utf-8", errors="replace")[-300:]
+            raise RuntimeError(f"ffmpeg split failed: {err_tail.strip()}")
+
+        chunk_files = sorted(chunk_dir.glob(f"groq_chunk_{safe_jid}_*.mp3"))
+        if not chunk_files:
+            raise RuntimeError("ไม่พบไฟล์เสียงหลังแปลงด้วย ffmpeg")
+
+        total_chunks = len(chunk_files)
+        sem = asyncio.Semaphore(3)
+        completed_chunks = 0
+        lang_arg = None if (not language or language == "auto") else language[:8]
+        headers = {"Authorization": f"Bearer {groq_key}"}
+
+        async def _send_chunk(idx: int, cpath: Path) -> tuple[int, dict[str, Any]]:
+            nonlocal completed_chunks
+            async with sem:
+                form_data: dict[str, Any] = {
+                    "model": groq_whisper_model,
+                    "response_format": "verbose_json",
+                    "temperature": "0",
+                }
+                if lang_arg:
+                    form_data["language"] = lang_arg
+                if lang_arg in ("th", None):
+                    form_data["prompt"] = GROQ_THAI_WHISPER_PROMPT
+
+                chunk_bytes = await asyncio.to_thread(cpath.read_bytes)
+                files = {"file": (cpath.name, chunk_bytes, "audio/mpeg")}
+                async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
+                    resp = await client.post(
+                        f"{GROQ_API_BASE}/audio/transcriptions",
+                        headers=headers,
+                        data=form_data,
+                        files=files,
+                    )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Groq Whisper HTTP {resp.status_code}: {resp.text[:300]}")
+                body = resp.json()
+                completed_chunks += 1
+                if safe_jid in _WHISPER_LIVE_JOBS:
+                    pct = min(96, max(15, int(15 + (completed_chunks / float(total_chunks)) * 80)))
+                    segs_now = body.get("segments") or []
+                    latest = ""
+                    if segs_now and isinstance(segs_now[-1], dict):
+                        latest = str(segs_now[-1].get("text") or "").strip()[:140]
+                    elif body.get("text"):
+                        latest = str(body.get("text"))[:140]
+                    _WHISPER_LIVE_JOBS[safe_jid].update({
+                        "phase": f"Groq Whisper Chunk {completed_chunks}/{total_chunks}",
+                        "progress_pct": pct,
+                        "processed_sec": round(completed_chunks * 600.0, 1),
+                        "segments_count": _WHISPER_LIVE_JOBS[safe_jid].get("segments_count", 0) + len(segs_now),
+                        "latest_text": latest,
+                        "elapsed_sec": round(time.time() - _WHISPER_LIVE_JOBS[safe_jid]["started_ts"], 1),
+                        "updated_at": now_str(),
+                    })
+                return idx, body
+
+        results = await asyncio.gather(*(_send_chunk(i, p) for i, p in enumerate(chunk_files)))
+        results.sort(key=lambda x: x[0])
+
+        all_segments: list[dict[str, Any]] = []
+        all_lines: list[str] = []
+        prev_clean = ""
+        total_dur = 0.0
+        detected_lang = lang_arg or "th"
+
+        for idx, body in results:
+            offset = idx * 600.0
+            c_dur = float(body.get("duration") or 0.0)
+            total_dur = max(total_dur, offset + c_dur)
+            if body.get("language"):
+                detected_lang = str(body["language"])
+            segs = body.get("segments") or []
+            if segs:
+                for seg in segs:
+                    raw_t = str(seg.get("text") or "").strip()
+                    txt = _clean_whisper_text(raw_t, prev_clean)
+                    if not txt:
+                        continue
+                    prev_clean = txt
+                    st = round(offset + float(seg.get("start") or 0.0), 2)
+                    en = round(offset + float(seg.get("end") or 0.0), 2)
+                    mins, secs = divmod(max(0, int(st)), 60)
+                    ts = f"[{mins:02d}:{secs:02d}]"
+                    all_segments.append({"start": st, "end": en, "timestamp": ts, "text": txt})
+                    all_lines.append(f"{ts} {txt}")
+            else:
+                txt = _clean_whisper_text(str(body.get("text") or ""), prev_clean)
+                if txt:
+                    prev_clean = txt
+                    mins, secs = divmod(max(0, int(offset)), 60)
+                    ts = f"[{mins:02d}:{secs:02d}]"
+                    all_segments.append({"start": offset, "end": round(offset + c_dur, 2), "timestamp": ts, "text": txt})
+                    all_lines.append(f"{ts} {txt}")
+
+        if safe_jid in _WHISPER_LIVE_JOBS:
+            _WHISPER_LIVE_JOBS[safe_jid].update({
+                "status": "completed",
+                "phase": "ถอดเสียงเสร็จสมบูรณ์ (Groq Cloud LPU)",
+                "progress_pct": 100,
+                "duration_sec": round(total_dur, 2),
+                "processed_sec": round(total_dur, 2),
+                "segments_count": len(all_segments),
+                "elapsed_sec": round(time.perf_counter() - t0, 1),
+                "updated_at": now_str(),
+            })
+
+        return {
+            "ok": True,
+            "transcript": "\n".join(all_lines).strip(),
+            "segments": all_segments,
+            "language": detected_lang,
+            "duration_sec": round(total_dur, 2),
+            "worker_name": "Groq Cloud LPU",
+            "device": "groq-lpu",
+            "model": groq_whisper_model,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    finally:
+        for f in chunk_dir.glob("*"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        try:
+            chunk_dir.rmdir()
+        except OSError:
+            pass
+
+
 @app.post("/v1/audio/transcriptions")
 async def v1_audio_transcriptions(request: Request, response: Response):
     response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
@@ -2552,7 +2934,72 @@ async def v1_audio_transcriptions(request: Request, response: Response):
     raw_jid = str(form.get("job_id") or uuid.uuid4().hex[:12])
     safe_jid = re.sub(r"[^a-zA-Z0-9_-]", "", raw_jid)[:64]
 
-    # Smart routing: 1) Dedicated Whisper GPU node -> 2) Any Colab GPU node -> 3) Other WS node
+    _AUDIO_STAGE_DIR.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex + uuid.uuid4().hex[:8]
+    staged_path = _AUDIO_STAGE_DIR / f"{token}{ext}"
+
+    total = 0
+    max_bytes = 150 * 1024 * 1024
+    groq_cfg = _get_groq_config()
+    try:
+        with open(staged_path, "wb") as f_out:
+            while True:
+                chunk = await up.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail="ขนาดไฟล์เสียงเกิน 150 MB")
+                f_out.write(chunk)
+        if total <= 0:
+            raise HTTPException(status_code=400, detail="ไฟล์เสียงว่างเปล่า")
+
+        # 1) Try Groq Cloud Whisper first when enabled & whisper_provider in ("auto", "groq")
+        if groq_cfg["enabled"] and groq_cfg["api_key"] and groq_cfg["whisper_provider"] in ("auto", "groq"):
+            try:
+                groq_res = await _transcribe_via_groq(
+                    staged_path=staged_path,
+                    ext=ext,
+                    language=language,
+                    safe_jid=safe_jid,
+                    groq_key=groq_cfg["api_key"],
+                    groq_whisper_model=groq_cfg["whisper_model"],
+                    filename=filename,
+                    size_bytes=total,
+                )
+                log_gateway_request(
+                    api_key_id=caller["api_key_id"],
+                    user_id=caller["user_id"],
+                    node_id=None,
+                    endpoint="/v1/audio/transcriptions",
+                    model_name=f"groq:{groq_cfg['whisper_model']}",
+                    status_code=200,
+                    latency_ms=float(groq_res.get("latency_ms") or 0.0),
+                    request_preview=f"audio:{filename} ({total} bytes) lang={language}",
+                    response_preview=str(groq_res.get("transcript") or "")[:600],
+                    client_ip=ip,
+                )
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return JSONResponse(status_code=200, content=groq_res, headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"})
+            except Exception as groq_exc:
+                if groq_cfg["whisper_provider"] == "groq":
+                    try:
+                        staged_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return JSONResponse(status_code=502, content={"error": {"message": f"Groq Whisper error: {groq_exc}"}})
+                # Otherwise whisper_provider == "auto" -> seamlessly fall back to Colab GPU!
+    except HTTPException:
+        try:
+            staged_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    # 2) Smart routing to Colab GPU: Dedicated Whisper GPU node -> Any Colab GPU node -> Other WS node
     nodes = select_online_nodes(require_ocr=False)
     ws_nodes = [n for n in nodes if node_ws_registry.is_online(int(n["id"]))]
     def _whisper_node_rank(n: dict[str, Any]) -> tuple[int, int]:
@@ -2568,29 +3015,16 @@ async def v1_audio_transcriptions(request: Request, response: Response):
         return (tier, int(n.get("priority") or 99))
     ws_nodes.sort(key=_whisper_node_rank)
     if not ws_nodes:
+        try:
+            staged_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         return JSONResponse(status_code=503, content={"error": {"message": "ไม่มี Colab GPU Worker ออนไลน์สำหรับถอดเสียง Whisper"}})
 
-    _AUDIO_STAGE_DIR.mkdir(parents=True, exist_ok=True)
-    token = uuid.uuid4().hex + uuid.uuid4().hex[:8]
-    staged_path = _AUDIO_STAGE_DIR / f"{token}{ext}"
-
-    total = 0
-    max_bytes = 150 * 1024 * 1024
     loop = asyncio.get_running_loop()
     fut: asyncio.Future = loop.create_future()
 
     try:
-        with open(staged_path, "wb") as f_out:
-            while True:
-                chunk = await up.read(1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise HTTPException(status_code=413, detail="ขนาดไฟล์เสียงเกิน 150 MB")
-                f_out.write(chunk)
-        if total <= 0:
-            raise HTTPException(status_code=400, detail="ไฟล์เสียงว่างเปล่า")
 
         node = ws_nodes[0]
         nid = int(node["id"])
@@ -2762,6 +3196,7 @@ def admin_update_user(user_id: int, payload: AdminUserUpdateIn, admin: dict[str,
 @app.get("/api/admin/settings")
 def admin_get_settings(_: dict[str, Any] = Depends(require_admin)):
     s = get_all_settings()
+    g = _get_groq_config()
     return {
         "lb_strategy": s.get("lb_strategy", "least_latency"),
         "alert_webhook_url": s.get("alert_webhook_url", ""),
@@ -2770,6 +3205,13 @@ def admin_get_settings(_: dict[str, Any] = Depends(require_admin)):
         "fallback_provider": s.get("fallback_provider", "gemini"),
         "has_fallback_api_key": bool(s.get("fallback_api_key")),
         "retention_days": int(s.get("retention_days", "30") or "30"),
+        "groq_enabled": g["enabled"],
+        "has_groq_api_key": bool(g["api_key"]),
+        "groq_api_key_masked": _mask_secret(g["api_key"]),
+        "groq_llm_model": g["llm_model"],
+        "groq_whisper_model": g["whisper_model"],
+        "llm_provider": g["llm_provider"],
+        "whisper_provider": g["whisper_provider"],
     }
 
 
@@ -2789,7 +3231,76 @@ def admin_update_settings(payload: SettingsUpdateIn, _: dict[str, Any] = Depends
         set_setting("fallback_api_key", payload.fallback_api_key.strip())
     if payload.retention_days is not None:
         set_setting("retention_days", str(payload.retention_days))
+    if payload.groq_api_key is not None and payload.groq_api_key.strip():
+        set_setting("groq_api_key", payload.groq_api_key.strip())
+    if payload.groq_enabled is not None:
+        set_setting("groq_enabled", "1" if _is_truthy_setting(payload.groq_enabled) else "0")
+    if payload.groq_llm_model is not None and payload.groq_llm_model.strip():
+        set_setting("groq_llm_model", payload.groq_llm_model.strip())
+    if payload.groq_whisper_model is not None and payload.groq_whisper_model.strip():
+        set_setting("groq_whisper_model", payload.groq_whisper_model.strip())
+    if payload.llm_provider is not None:
+        lp = payload.llm_provider.strip().lower()
+        if lp in ("auto", "groq", "colab", "local"):
+            set_setting("llm_provider", lp)
+    if payload.whisper_provider is not None:
+        wp = payload.whisper_provider.strip().lower()
+        if wp in ("auto", "groq", "colab"):
+            set_setting("whisper_provider", wp)
     return {"ok": True}
+
+
+@app.post("/api/admin/test-groq")
+async def admin_test_groq(
+    payload: Optional[TestGroqIn] = Body(default=None),
+    _: dict[str, Any] = Depends(require_admin),
+):
+    g = _get_groq_config()
+    api_key = ((payload.groq_api_key if payload else None) or "").strip() or g["api_key"]
+    llm_model = ((payload.groq_llm_model if payload else None) or "").strip() or g["llm_model"]
+    if not api_key:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ระบุ Groq API Key (gsk_...)")
+
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+            m_resp = await client.get(f"{GROQ_API_BASE}/models", headers=headers)
+            if m_resp.status_code >= 400:
+                raise HTTPException(status_code=400, detail=f"Groq /models HTTP {m_resp.status_code}: {m_resp.text[:250]}")
+            m_data = (m_resp.json() or {}).get("data") or []
+            all_models = [str(m.get("id")) for m in m_data if isinstance(m, dict) and m.get("id")]
+            whisper_models = [m for m in all_models if "whisper" in m.lower()]
+            llm_models = [m for m in all_models if "whisper" not in m.lower() and "guard" not in m.lower()]
+
+            c_resp = await client.post(
+                f"{GROQ_API_BASE}/chat/completions",
+                headers=headers,
+                json={
+                    "model": llm_model,
+                    "messages": [{"role": "user", "content": "ตอบสั้นๆ เป็นภาษาไทยว่า: เชื่อมต่อ Groq สำเร็จ"}],
+                    "max_tokens": 40,
+                    "temperature": 0.1,
+                },
+            )
+            if c_resp.status_code >= 400:
+                raise HTTPException(status_code=400, detail=f"Groq Chat HTTP {c_resp.status_code}: {c_resp.text[:250]}")
+            c_body = c_resp.json() or {}
+            reply = str((((c_body.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "models_count": len(all_models),
+            "whisper_models": whisper_models,
+            "llm_models": llm_models[:20],
+            "model_tested": llm_model,
+            "latency_ms": latency_ms,
+            "reply": reply,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"เชื่อมต่อ Groq ไม่สำเร็จ: {exc}")
 
 
 @app.post("/api/admin/test-webhook")

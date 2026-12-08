@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=7" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -501,6 +501,75 @@
             </div>
           </div>
 
+          <div class="bento-card glass form-stack admin-only hidden">
+            <div class="row-gap" style="justify-content:space-between;align-items:center;">
+              <div>
+                <h3 style="margin:0;">Groq Cloud Engine (Whisper + 70B LLM)</h3>
+                <div class="muted small">เร่งความเร็วถอดเสียงภาษาไทยและสรุปผลด้วย Groq LPU (พร้อม Fallback ไป Colab GPU อัตโนมัติ)</div>
+              </div>
+              <button class="btn btn-ghost btn-pill btn-xs" onclick="testGroqConnection()">ทดสอบ Groq</button>
+            </div>
+            <div class="ios-settings-group">
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">เปิดใช้งาน Groq Cloud Engine</div>
+                  <div class="muted small">ใช้ Groq API สำหรับงาน Whisper และ LLM ตามนโยบาย Routing ด้านล่าง</div>
+                </div>
+                <label class="ios-switch-wrap">
+                  <input type="checkbox" id="set-groq-enabled" class="ios-switch-input" />
+                  <span class="ios-switch"></span>
+                </label>
+              </div>
+              <div class="ios-setting-row" style="flex-direction:column;align-items:stretch;gap:0.4rem;">
+                <div class="row-gap" style="justify-content:space-between;">
+                  <div class="setting-title">Groq API Key</div>
+                  <span id="set-groq-key-status" class="muted small mono">ยังไม่ได้ตั้งค่า</span>
+                </div>
+                <input type="password" id="set-groq-key" class="mono" placeholder="gsk_... (เว้นว่างหากไม่เปลี่ยนคีย์เดิม)" autocomplete="off" />
+              </div>
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">LLM Routing Provider</div>
+                  <div class="muted small">เลือกปลายทางหลักสำหรับ /v1/chat/completions</div>
+                </div>
+                <select id="set-llm-provider" class="input-sm">
+                  <option value="auto">Auto (Colab GPU -&gt; Groq/Local)</option>
+                  <option value="groq">Groq Cloud (70B เร็วมาก)</option>
+                  <option value="colab">Colab GPU</option>
+                  <option value="local">Local PC</option>
+                </select>
+              </div>
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">Whisper Routing Provider</div>
+                  <div class="muted small">เลือกปลายทางหลักสำหรับ /v1/audio/transcriptions</div>
+                </div>
+                <select id="set-whisper-provider" class="input-sm">
+                  <option value="auto">Auto (Groq Whisper -&gt; Colab GPU)</option>
+                  <option value="groq">Groq Whisper เท่านั้น</option>
+                  <option value="colab">Colab GPU เท่านั้น</option>
+                </select>
+              </div>
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">Groq LLM Model</div>
+                  <div class="muted small">โมเดลเริ่มต้นเมื่อรันผ่าน Groq Cloud</div>
+                </div>
+                <input type="text" id="set-groq-llm-model" class="input-sm mono" value="llama-3.3-70b-versatile" style="min-width:210px;" />
+              </div>
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">Groq Whisper Model</div>
+                  <div class="muted small">โมเดลถอดเสียงบน Groq Cloud</div>
+                </div>
+                <select id="set-groq-whisper-model" class="input-sm mono">
+                  <option value="whisper-large-v3-turbo">whisper-large-v3-turbo</option>
+                  <option value="whisper-large-v3">whisper-large-v3</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
           <div class="bento-card glass admin-only hidden">
             <div class="card-head"><h3>Admin User Management</h3></div>
             <div class="table-wrap">
@@ -566,6 +635,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>
