@@ -1,0 +1,1274 @@
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+import json
+import logging
+from pathlib import Path
+import re
+import time
+from typing import Any, Optional
+import uuid
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+import httpx
+from pydantic import BaseModel, Field
+
+from app.config import (
+    APP_NAME,
+    APP_VERSION,
+    COOKIE_NAME,
+    COOKIE_SECURE,
+    JWT_EXPIRE_HOURS,
+    LOCKOUT_MINUTES,
+    MAX_LOGIN_ATTEMPTS,
+    PUBLIC_GATEWAY_URL,
+    STORAGE_DB_NAME,
+    STORAGE_ENGINE,
+)
+from app.database import (
+    APP_TZ,
+    db_session,
+    get_all_settings,
+    get_setting,
+    init_db,
+    now_dt,
+    now_str,
+    rows_to_dicts,
+    set_setting,
+)
+from app.deps import get_client_ip, get_current_user, require_admin, resolve_gateway_caller
+from app.monitor import check_apps_health, send_alert_webhook
+from app.proxy import (
+    call_gemini_fallback,
+    generate_colab_worker_snippet,
+    log_gateway_request,
+    select_online_nodes,
+    stream_colab_chat,
+)
+from app.security import (
+    create_access_token,
+    generate_api_key,
+    generate_node_secret,
+    hash_password,
+    hash_token,
+    rate_limiter,
+    validate_password_strength,
+    verify_password,
+)
+
+logger = logging.getLogger("ai_gateway")
+if not logger.handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
+_APP_STARTED_AT = time.monotonic()
+_VRAM_ALERT_COOLDOWN: dict[int, float] = {}
+
+init_db()
+
+
+def _mark_stale_nodes_offline() -> list[dict[str, Any]]:
+    cutoff = (now_dt() - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+    went_offline: list[dict[str, Any]] = []
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, node_name, last_heartbeat_at
+            FROM colab_nodes
+            WHERE status='ONLINE' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < ?)
+            """,
+            (cutoff,),
+        ).fetchall()
+        for r in rows:
+            went_offline.append(dict(r))
+            conn.execute("UPDATE colab_nodes SET status='OFFLINE' WHERE id=?", (r["id"],))
+    return went_offline
+
+
+def _prune_old_records() -> None:
+    try:
+        days = max(1, int(get_setting("retention_days", "30") or "30"))
+    except Exception:
+        days = 30
+    cutoff = (now_dt() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    with db_session() as conn:
+        conn.execute("DELETE FROM request_logs WHERE created_at < ?", (cutoff,))
+        conn.execute("DELETE FROM node_metrics_history WHERE recorded_at < ?", (cutoff,))
+
+
+async def _background_watchdog_loop() -> None:
+    cycle = 0
+    await asyncio.sleep(10)
+    while True:
+        try:
+            dropped = await asyncio.to_thread(_mark_stale_nodes_offline)
+            for node in dropped:
+                await send_alert_webhook(
+                    title=f"Colab Node OFFLINE: {node['node_name']}",
+                    message=f"Node `{node['node_name']}` ไม่ส่ง Heartbeat เกิน 60 วินาที (ล่าสุด: {node.get('last_heartbeat_at') or '-'})",
+                    severity="critical",
+                )
+            cycle += 1
+            if cycle % 120 == 0:
+                await asyncio.to_thread(_prune_old_records)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.debug("Watchdog loop error", exc_info=True)
+        await asyncio.sleep(30)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(_background_watchdog_loop())
+    logger.info("%s started (storage=%s db=%s)", APP_NAME, STORAGE_ENGINE, STORAGE_DB_NAME)
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title=APP_NAME, version=APP_VERSION, docs_url="/api/docs", redoc_url=None, lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    req_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
+    request.state.request_id = req_id
+    t0 = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Unhandled error req_id=%s %s %s", req_id, request.method, request.url.path)
+        response = JSONResponse(
+            status_code=500,
+            content={"detail": "เกิดข้อผิดพลาดภายในระบบ กรุณาลองใหม่อีกครั้ง", "error_id": req_id},
+        )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    response.headers["X-Request-ID"] = req_id
+    response.headers["X-Process-Time-Ms"] = str(elapsed_ms)
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+
+    path = request.url.path
+    if path.startswith("/api/") or path.startswith("/v1/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    elif path.startswith("/static/"):
+        response.headers.setdefault("Cache-Control", "public, max-age=3600")
+    elif path == "/":
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    req_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
+    errors = [
+        {"loc": ".".join(str(x) for x in err.get("loc", [])), "msg": err.get("msg", "Invalid value")}
+        for err in exc.errors()
+    ]
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={"detail": "ข้อมูลคำขอไม่ถูกต้อง", "errors": errors, "error_id": req_id},
+    )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    req_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
+    logger.exception("Unhandled exception req_id=%s %s %s", req_id, request.method, request.url.path)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": "เกิดข้อผิดพลาดภายในระบบ กรุณาลองใหม่อีกครั้ง", "error_id": req_id},
+    )
+
+
+# ==================== Pydantic Schemas ====================
+class RegisterIn(BaseModel):
+    username: str = Field(..., min_length=3, max_length=32)
+    email: str = Field(..., min_length=5, max_length=120)
+    full_name: str = Field("", max_length=120)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class LoginIn(BaseModel):
+    username: str = Field(..., min_length=2, max_length=120)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class AdminUserUpdateIn(BaseModel):
+    role: Optional[str] = Field(None, pattern="^(admin|user)$")
+    is_active: Optional[bool] = None
+    full_name: Optional[str] = None
+    reset_password: Optional[str] = None
+
+
+class NodeCreateIn(BaseModel):
+    node_name: str = Field(..., min_length=2, max_length=80)
+    priority: int = Field(10, ge=1, le=100)
+    supported_models: str = Field("qwen2.5-7b,llama-3.1-8b,typhoon-ocr", max_length=500)
+
+
+class NodeUpdateIn(BaseModel):
+    status: Optional[str] = Field(None, pattern="^(ONLINE|OFFLINE|MAINTENANCE)$")
+    priority: Optional[int] = Field(None, ge=1, le=100)
+    supported_models: Optional[str] = Field(None, max_length=500)
+
+
+class NodeHeartbeatIn(BaseModel):
+    node_secret: Optional[str] = None
+    tunnel_url: str = Field("", max_length=255)
+    gpu_name: str = Field("", max_length=120)
+    vram_used_mb: int = Field(0, ge=0)
+    vram_total_mb: int = Field(0, ge=0)
+    supported_models: str = Field("", max_length=500)
+    uptime_seconds: int = Field(0, ge=0)
+
+
+class ApiKeyCreateIn(BaseModel):
+    name: str = Field(..., min_length=2, max_length=100)
+    scopes: str = Field("llm,ocr", pattern="^(llm,ocr|ocr,llm|llm|ocr)$")
+    rpm_limit: int = Field(60, ge=1, le=10000)
+    rpd_limit: int = Field(1000, ge=1, le=1000000)
+    expires_days: Optional[int] = Field(90, ge=1, le=3650)
+
+
+class ApiKeyUpdateIn(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=100)
+    scopes: Optional[str] = Field(None, pattern="^(llm,ocr|ocr,llm|llm|ocr)$")
+    rpm_limit: Optional[int] = Field(None, ge=1, le=10000)
+    rpd_limit: Optional[int] = Field(None, ge=1, le=1000000)
+    is_active: Optional[bool] = None
+
+
+class SettingsUpdateIn(BaseModel):
+    lb_strategy: Optional[str] = Field(None, pattern="^(least_latency|round_robin)$")
+    alert_webhook_url: Optional[str] = None
+    alert_webhook_type: Optional[str] = Field(None, pattern="^(discord|telegram|line|generic)$")
+    fallback_enabled: Optional[bool] = None
+    fallback_provider: Optional[str] = None
+    fallback_api_key: Optional[str] = None
+    retention_days: Optional[int] = Field(None, ge=1, le=365)
+
+
+class TestWebhookIn(BaseModel):
+    alert_webhook_url: Optional[str] = None
+    alert_webhook_type: Optional[str] = None
+
+
+# ==================== Health & App Monitor ====================
+@app.get("/api/health")
+def health_check():
+    db_ok = False
+    try:
+        with db_session() as conn:
+            conn.execute("SELECT 1").fetchone()
+        db_ok = True
+    except Exception:
+        logger.exception("Health check failed on %s", STORAGE_ENGINE)
+
+    payload = {
+        "ok": db_ok,
+        "status": "healthy" if db_ok else "unhealthy",
+        "app": APP_NAME,
+        "version": APP_VERSION,
+        "uptime_seconds": int(time.monotonic() - _APP_STARTED_AT),
+        "database": "ok" if db_ok else "error",
+        "storage_engine": STORAGE_ENGINE,
+        "storage_db": STORAGE_DB_NAME,
+        "timestamp": now_str(),
+    }
+    if not db_ok:
+        return JSONResponse(status_code=503, content=payload)
+    return payload
+
+
+@app.get("/api/monitor/apps")
+async def monitor_apps(_: dict[str, Any] = Depends(get_current_user)):
+    return await check_apps_health()
+
+
+# ==================== Auth & Profile ====================
+@app.post("/api/auth/register")
+def register(payload: RegisterIn, request: Request):
+    ip = get_client_ip(request)
+    if not rate_limiter.check(f"reg:{ip}", limit=10, window_seconds=300):
+        raise HTTPException(status_code=429, detail="สมัครสมาชิกถี่เกินไป กรุณารอสักครู่")
+
+    uname = payload.username.strip().lower()
+    if not re.match(r"^[a-z0-9_.-]{3,32}$", uname):
+        raise HTTPException(status_code=400, detail="ชื่อผู้ใช้ต้องเป็นตัวอักษรภาษาอังกฤษ ตัวเลข หรือ _ . - (3-32 ตัว)")
+    email = payload.email.strip().lower()
+    if "@" not in email or "." not in email:
+        raise HTTPException(status_code=400, detail="รูปแบบอีเมลไม่ถูกต้อง")
+    pw_err = validate_password_strength(payload.password)
+    if pw_err:
+        raise HTTPException(status_code=400, detail=pw_err)
+
+    with db_session() as conn:
+        exists = conn.execute("SELECT id FROM users WHERE username=? OR email=?", (uname, email)).fetchone()
+        if exists:
+            raise HTTPException(status_code=409, detail="ชื่อผู้ใช้หรืออีเมลนี้ถูกใช้งานแล้ว")
+        cur = conn.execute(
+            """
+            INSERT INTO users (username, email, full_name, password_hash, role, is_active, created_at)
+            VALUES (?, ?, ?, ?, 'user', 1, ?)
+            """,
+            (uname, email, payload.full_name.strip(), hash_password(payload.password), now_str()),
+        )
+        uid = cur.lastrowid
+    return {"ok": True, "id": uid, "message": "สมัครสมาชิกสำเร็จ สามารถเข้าสู่ระบบได้ทันที"}
+
+
+@app.post("/api/auth/login")
+def login(payload: LoginIn, request: Request, response: Response):
+    ip = get_client_ip(request)
+    if not rate_limiter.check(f"login:{ip}", limit=20, window_seconds=300):
+        raise HTTPException(status_code=429, detail="พยายามเข้าสู่ระบบถี่เกินไป กรุณารอสักครู่")
+
+    ident = payload.username.strip().lower()
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE lower(username)=? OR lower(email)=?",
+            (ident, ident),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
+
+        user = dict(row)
+        if user.get("locked_until"):
+            locked_dt = datetime.strptime(user["locked_until"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=APP_TZ)
+            if now_dt() < locked_dt:
+                raise HTTPException(status_code=423, detail="บัญชีถูกล็อกชั่วคราวเนื่องจากใส่รหัสผ่านผิดหลายครั้ง")
+
+        if not verify_password(payload.password, user["password_hash"]):
+            attempts = int(user.get("failed_attempts") or 0) + 1
+            locked_until = None
+            if attempts >= MAX_LOGIN_ATTEMPTS:
+                locked_until = (now_dt() + timedelta(minutes=LOCKOUT_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                "UPDATE users SET failed_attempts=?, locked_until=? WHERE id=?",
+                (attempts, locked_until, user["id"]),
+            )
+            raise HTTPException(status_code=401, detail="ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
+
+        if not user.get("is_active"):
+            raise HTTPException(status_code=403, detail="บัญชีนี้ถูกระงับการใช้งาน")
+
+        conn.execute(
+            "UPDATE users SET failed_attempts=0, locked_until=NULL, last_login=? WHERE id=?",
+            (now_str(), user["id"]),
+        )
+
+    token = create_access_token(user["id"], user["username"], user["role"])
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=JWT_EXPIRE_HOURS * 3600,
+        path="/",
+    )
+    return {
+        "ok": True,
+        "user": {
+            "id": user["id"],
+            "username": user["username"],
+            "email": user["email"],
+            "full_name": user["full_name"],
+            "role": user["role"],
+            "is_active": bool(user["is_active"]),
+        },
+    }
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def me(user: dict[str, Any] = Depends(get_current_user)):
+    return {"user": user}
+
+
+@app.post("/api/auth/change-password")
+def change_password(payload: ChangePasswordIn, user: dict[str, Any] = Depends(get_current_user)):
+    pw_err = validate_password_strength(payload.new_password)
+    if pw_err:
+        raise HTTPException(status_code=400, detail=pw_err)
+    with db_session() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id=?", (user["id"],)).fetchone()
+        if not row or not verify_password(payload.current_password, row["password_hash"]):
+            raise HTTPException(status_code=400, detail="รหัสผ่านเดิมไม่ถูกต้อง")
+        conn.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(payload.new_password), user["id"]))
+    return {"ok": True, "message": "เปลี่ยนรหัสผ่านเรียบร้อยแล้ว"}
+
+
+# ==================== Monitor Dashboard & Logs ====================
+def _format_node_public(r: dict[str, Any]) -> dict[str, Any]:
+    v_used = int(r.get("vram_used_mb") or 0)
+    v_total = int(r.get("vram_total_mb") or 0)
+    v_pct = round((v_used / v_total) * 100.0, 1) if v_total > 0 else 0.0
+    return {
+        "id": r["id"],
+        "node_name": r["node_name"],
+        "tunnel_url": r.get("tunnel_url") or "",
+        "gpu_name": r.get("gpu_name") or "Awaiting Heartbeat",
+        "vram_used_mb": v_used,
+        "vram_total_mb": v_total,
+        "vram_percent": v_pct,
+        "supported_models": r.get("supported_models") or "",
+        "status": r.get("status") or "OFFLINE",
+        "priority": int(r.get("priority") or 10),
+        "latency_ms": round(float(r.get("latency_ms") or 0), 1),
+        "uptime_seconds": int(r.get("uptime_seconds") or 0),
+        "last_heartbeat_at": r.get("last_heartbeat_at"),
+        "created_at": r.get("created_at"),
+    }
+
+
+@app.get("/api/dashboard/summary")
+def dashboard_summary(
+    range: str = Query("24h", pattern="^(1h|24h|7d)$"),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    _mark_stale_nodes_offline()
+    now = now_dt()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    if range == "1h":
+        since = (now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        bucket_len = 16  # YYYY-MM-DD HH:MM
+    elif range == "7d":
+        since = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
+        bucket_len = 10  # YYYY-MM-DD
+    else:
+        since = (now - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+        bucket_len = 13  # YYYY-MM-DD HH
+
+    with db_session() as conn:
+        nodes_rows = conn.execute("SELECT * FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()
+        nodes = [_format_node_public(dict(r)) for r in nodes_rows]
+
+        # Today KPIs
+        if user["role"] == "admin":
+            kpi_row = conn.execute(
+                """
+                SELECT COUNT(*) AS reqs,
+                       SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END) AS ok_reqs,
+                       COALESCE(AVG(latency_ms), 0) AS avg_lat,
+                       COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens
+                FROM request_logs
+                WHERE created_at >= ?
+                """,
+                (today_start,),
+            ).fetchone()
+            range_logs = conn.execute(
+                """
+                SELECT rl.created_at, rl.status_code, rl.latency_ms, rl.model_name,
+                       rl.prompt_tokens, rl.completion_tokens, k.name AS key_name
+                FROM request_logs rl
+                LEFT JOIN api_keys k ON k.id = rl.api_key_id
+                WHERE rl.created_at >= ?
+                ORDER BY rl.created_at ASC
+                """,
+                (since,),
+            ).fetchall()
+        else:
+            kpi_row = conn.execute(
+                """
+                SELECT COUNT(*) AS reqs,
+                       SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END) AS ok_reqs,
+                       COALESCE(AVG(latency_ms), 0) AS avg_lat,
+                       COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens
+                FROM request_logs
+                WHERE user_id=? AND created_at >= ?
+                """,
+                (user["id"], today_start),
+            ).fetchone()
+            range_logs = conn.execute(
+                """
+                SELECT rl.created_at, rl.status_code, rl.latency_ms, rl.model_name,
+                       rl.prompt_tokens, rl.completion_tokens, k.name AS key_name
+                FROM request_logs rl
+                LEFT JOIN api_keys k ON k.id = rl.api_key_id
+                WHERE rl.user_id=? AND rl.created_at >= ?
+                ORDER BY rl.created_at ASC
+                """,
+                (user["id"], since),
+            ).fetchall()
+
+    kpi = dict(kpi_row) if kpi_row else {}
+    reqs_today = int(kpi.get("reqs") or 0)
+    ok_reqs = int(kpi.get("ok_reqs") or 0)
+    success_rate = round((ok_reqs / reqs_today) * 100.0, 1) if reqs_today > 0 else 100.0
+    active_nodes = sum(1 for n in nodes if n["status"] == "ONLINE")
+
+    # Bucketed traffic series + usage by model & key
+    buckets: dict[str, dict[str, Any]] = {}
+    by_model: dict[str, int] = {}
+    by_key: dict[str, int] = {}
+    for lr in range_logs:
+        d = dict(lr)
+        ts = str(d.get("created_at") or "")
+        bkey = ts[:bucket_len]
+        if bkey not in buckets:
+            buckets[bkey] = {"total": 0, "errors": 0, "lat_sum": 0.0}
+        buckets[bkey]["total"] += 1
+        sc = int(d.get("status_code") or 200)
+        if sc >= 400:
+            buckets[bkey]["errors"] += 1
+        buckets[bkey]["lat_sum"] += float(d.get("latency_ms") or 0)
+
+        mname = str(d.get("model_name") or "unknown")
+        by_model[mname] = by_model.get(mname, 0) + 1
+        kname = str(d.get("key_name") or "Playground")
+        by_key[kname] = by_key.get(kname, 0) + 1
+
+    traffic_series = []
+    for bkey in sorted(buckets.keys()):
+        b = buckets[bkey]
+        label = bkey[-5:] if range == "1h" else (bkey[11:13] + ":00" if range == "24h" else bkey[5:])
+        err_rate = round((b["errors"] / max(b["total"], 1)) * 100.0, 1)
+        traffic_series.append(
+            {
+                "label": label,
+                "bucket": bkey,
+                "requests": b["total"],
+                "errors": b["errors"],
+                "error_rate": err_rate,
+                "avg_latency_ms": round(b["lat_sum"] / max(b["total"], 1), 1),
+            }
+        )
+
+    return {
+        "range": range,
+        "kpis": {
+            "requests_today": reqs_today,
+            "active_nodes": active_nodes,
+            "total_nodes": len(nodes),
+            "success_rate": success_rate,
+            "avg_latency_ms": round(float(kpi.get("avg_lat") or 0), 1),
+            "total_tokens": int(kpi.get("total_tokens") or 0),
+        },
+        "nodes": nodes,
+        "traffic_series": traffic_series,
+        "usage_by_model": [{"name": k, "count": v} for k, v in sorted(by_model.items(), key=lambda x: -x[1])[:8]],
+        "usage_by_key": [{"name": k, "count": v} for k, v in sorted(by_key.items(), key=lambda x: -x[1])[:8]],
+    }
+
+
+@app.get("/api/dashboard/logs")
+def dashboard_logs(
+    limit: int = Query(50, ge=1, le=200),
+    status_filter: str = Query("", alias="status"),
+    endpoint: str = "",
+    search: str = "",
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    where: list[str] = []
+    params: list[Any] = []
+    if user["role"] != "admin":
+        where.append("rl.user_id = ?")
+        params.append(user["id"])
+    if status_filter == "ok":
+        where.append("rl.status_code >= 200 AND rl.status_code < 400")
+    elif status_filter == "error":
+        where.append("rl.status_code >= 400")
+    elif status_filter.isdigit():
+        where.append("rl.status_code = ?")
+        params.append(int(status_filter))
+    if endpoint.strip():
+        where.append("rl.endpoint LIKE ?")
+        params.append(f"%{endpoint.strip()}%")
+    if search.strip():
+        q = f"%{search.strip()}%"
+        where.append("(rl.model_name LIKE ? OR rl.request_preview LIKE ? OR rl.error_message LIKE ? OR k.name LIKE ?)")
+        params.extend([q, q, q, q])
+
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    params.append(limit)
+    sql = f"""
+        SELECT rl.id, rl.endpoint, rl.model_name, rl.status_code, rl.latency_ms,
+               rl.prompt_tokens, rl.completion_tokens, rl.error_message, rl.client_ip, rl.created_at,
+               k.name AS key_name, k.key_prefix, n.node_name
+        FROM request_logs rl
+        LEFT JOIN api_keys k ON k.id = rl.api_key_id
+        LEFT JOIN colab_nodes n ON n.id = rl.node_id
+        {where_sql}
+        ORDER BY rl.id DESC
+        LIMIT ?
+    """
+    with db_session() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return {"logs": rows_to_dicts(rows)}
+
+
+@app.get("/api/dashboard/logs/{log_id}")
+def dashboard_log_detail(log_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT rl.*, k.name AS key_name, k.key_prefix, n.node_name, u.username
+            FROM request_logs rl
+            LEFT JOIN api_keys k ON k.id = rl.api_key_id
+            LEFT JOIN colab_nodes n ON n.id = rl.node_id
+            LEFT JOIN users u ON u.id = rl.user_id
+            WHERE rl.id = ?
+            """,
+            (log_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบ Request Log ที่ระบุ")
+    rec = dict(row)
+    if user["role"] != "admin" and rec.get("user_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์ดู Log นี้")
+    return {"log": rec}
+
+
+# ==================== Colab Node Orchestrator ====================
+@app.get("/api/nodes")
+def list_nodes(_: dict[str, Any] = Depends(get_current_user)):
+    _mark_stale_nodes_offline()
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()
+    return {"nodes": [_format_node_public(dict(r)) for r in rows]}
+
+
+@app.post("/api/nodes")
+def create_node(payload: NodeCreateIn, request: Request, _: dict[str, Any] = Depends(require_admin)):
+    raw_secret, secret_hash = generate_node_secret()
+    name = payload.node_name.strip()
+    with db_session() as conn:
+        exists = conn.execute("SELECT id FROM colab_nodes WHERE node_name=?", (name,)).fetchone()
+        if exists:
+            raise HTTPException(status_code=409, detail="ชื่อ Node นี้มีอยู่ในระบบแล้ว")
+        cur = conn.execute(
+            """
+            INSERT INTO colab_nodes (node_name, node_secret_hash, supported_models, status, priority, created_at)
+            VALUES (?, ?, ?, 'OFFLINE', ?, ?)
+            """,
+            (name, secret_hash, payload.supported_models.strip(), payload.priority, now_str()),
+        )
+        nid = cur.lastrowid
+
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "ai.nutthawut.dev"
+    scheme = "https" if (request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https") else "http"
+    gw_url = f"{scheme}://{host}" if "nutthawut.dev" in host else PUBLIC_GATEWAY_URL
+    snippet = generate_colab_worker_snippet(name, raw_secret, gateway_url=gw_url)
+    return {"ok": True, "id": nid, "node_name": name, "node_secret": raw_secret, "colab_snippet": snippet}
+
+
+@app.patch("/api/nodes/{node_id}")
+def update_node(node_id: int, payload: NodeUpdateIn, _: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
+        cur = dict(row)
+        new_status = payload.status if payload.status is not None else cur["status"]
+        new_prio = payload.priority if payload.priority is not None else cur["priority"]
+        new_models = payload.supported_models.strip() if payload.supported_models is not None else (cur.get("supported_models") or "")
+        conn.execute(
+            "UPDATE colab_nodes SET status=?, priority=?, supported_models=? WHERE id=?",
+            (new_status, new_prio, new_models, node_id),
+        )
+    return {"ok": True}
+
+
+@app.delete("/api/nodes/{node_id}")
+def delete_node(node_id: int, _: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        conn.execute("DELETE FROM colab_nodes WHERE id=?", (node_id,))
+    return {"ok": True}
+
+
+@app.post("/api/nodes/{node_id}/ping")
+async def ping_node(node_id: int, _: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
+    node = dict(row)
+    tunnel_url = (node.get("tunnel_url") or "").strip().rstrip("/")
+    if not tunnel_url:
+        raise HTTPException(status_code=400, detail="Node นี้ยังไม่มี Tunnel URL (รอ Colab ส่ง Heartbeat)")
+
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(f"{tunnel_url}/health")
+        latency = round((time.perf_counter() - t0) * 1000.0, 1)
+        ok = 200 <= resp.status_code < 400
+        with db_session() as conn:
+            conn.execute(
+                "UPDATE colab_nodes SET latency_ms=?, status=? WHERE id=?",
+                (latency, "ONLINE" if ok and node["status"] != "MAINTENANCE" else node["status"], node_id),
+            )
+        return {"ok": ok, "http_status": resp.status_code, "latency_ms": latency}
+    except Exception as e:
+        return {"ok": False, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(e)}
+
+
+@app.post("/internal/nodes/heartbeat")
+async def node_heartbeat(payload: NodeHeartbeatIn, request: Request):
+    secret = request.headers.get("x-node-secret", "").strip() or (payload.node_secret or "").strip()
+    if not secret:
+        raise HTTPException(status_code=401, detail="Missing X-Node-Secret header")
+
+    shash = hash_token(secret)
+    ts = now_str()
+    v_pct = round((payload.vram_used_mb / payload.vram_total_mb) * 100.0, 1) if payload.vram_total_mb > 0 else 0.0
+
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM colab_nodes WHERE node_secret_hash=?", (shash,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="Invalid node secret")
+        node = dict(row)
+        new_status = "MAINTENANCE" if node["status"] == "MAINTENANCE" else "ONLINE"
+        conn.execute(
+            """
+            UPDATE colab_nodes
+            SET tunnel_url=?, gpu_name=?, vram_used_mb=?, vram_total_mb=?,
+                supported_models=?, uptime_seconds=?, status=?, last_heartbeat_at=?
+            WHERE id=?
+            """,
+            (
+                payload.tunnel_url.strip() or node.get("tunnel_url") or "",
+                payload.gpu_name.strip() or node.get("gpu_name") or "",
+                payload.vram_used_mb,
+                payload.vram_total_mb,
+                payload.supported_models.strip() or node.get("supported_models") or "",
+                payload.uptime_seconds,
+                new_status,
+                ts,
+                node["id"],
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO node_metrics_history (node_id, vram_percent, avg_latency_ms, rpm, recorded_at)
+            VALUES (?, ?, ?, 0, ?)
+            """,
+            (node["id"], v_pct, float(node.get("latency_ms") or 0), ts),
+        )
+
+    # Alert if VRAM > 90% (rate-limited to once per 10 mins per node)
+    if v_pct > 90.0:
+        last_alert = _VRAM_ALERT_COOLDOWN.get(node["id"], 0.0)
+        if time.monotonic() - last_alert > 600:
+            _VRAM_ALERT_COOLDOWN[node["id"]] = time.monotonic()
+            asyncio.create_task(
+                send_alert_webhook(
+                    title=f"High GPU VRAM Warning: {node['node_name']}",
+                    message=f"GPU `{payload.gpu_name}` ใช้ VRAM ไปแล้ว {v_pct}% ({payload.vram_used_mb}/{payload.vram_total_mb} MB)",
+                    severity="warning",
+                )
+            )
+
+    return {"ok": True, "node_id": node["id"], "status": new_status, "timestamp": ts}
+
+
+# ==================== API Keys & Quotas ====================
+@app.get("/api/keys")
+def list_api_keys(user: dict[str, Any] = Depends(get_current_user)):
+    base = """
+        SELECT k.id, k.user_id, u.username, k.name, k.key_prefix, k.scopes,
+               k.rpm_limit, k.rpd_limit, k.is_active, k.expires_at, k.last_used_at, k.created_at
+        FROM api_keys k
+        JOIN users u ON u.id = k.user_id
+    """
+    with db_session() as conn:
+        if user["role"] == "admin":
+            rows = conn.execute(base + " ORDER BY k.id DESC").fetchall()
+        else:
+            rows = conn.execute(base + " WHERE k.user_id=? ORDER BY k.id DESC", (user["id"],)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["is_active"] = bool(d.get("is_active", 1))
+        out.append(d)
+    return {"keys": out}
+
+
+@app.post("/api/keys")
+def create_api_key(payload: ApiKeyCreateIn, user: dict[str, Any] = Depends(get_current_user)):
+    raw_key, prefix, key_hash = generate_api_key()
+    expires_at = (
+        (now_dt() + timedelta(days=payload.expires_days)).strftime("%Y-%m-%d %H:%M:%S")
+        if payload.expires_days
+        else None
+    )
+    with db_session() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes, rpm_limit, rpd_limit, is_active, expires_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                user["id"],
+                payload.name.strip(),
+                prefix,
+                key_hash,
+                payload.scopes,
+                payload.rpm_limit,
+                payload.rpd_limit,
+                expires_at,
+                now_str(),
+            ),
+        )
+        kid = cur.lastrowid
+    return {"ok": True, "id": kid, "api_key": raw_key, "key_prefix": prefix, "expires_at": expires_at}
+
+
+@app.patch("/api/keys/{key_id}")
+def update_api_key(key_id: int, payload: ApiKeyUpdateIn, user: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM api_keys WHERE id=?", (key_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="ไม่พบ API Key ที่ระบุ")
+        rec = dict(row)
+        if user["role"] != "admin" and rec["user_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์แก้ไข API Key นี้")
+        conn.execute(
+            """
+            UPDATE api_keys
+            SET name=?, scopes=?, rpm_limit=?, rpd_limit=?, is_active=?
+            WHERE id=?
+            """,
+            (
+                payload.name.strip() if payload.name is not None else rec["name"],
+                payload.scopes if payload.scopes is not None else rec["scopes"],
+                payload.rpm_limit if payload.rpm_limit is not None else rec["rpm_limit"],
+                payload.rpd_limit if payload.rpd_limit is not None else rec["rpd_limit"],
+                1 if (payload.is_active if payload.is_active is not None else bool(rec["is_active"])) else 0,
+                key_id,
+            ),
+        )
+    return {"ok": True}
+
+
+@app.delete("/api/keys/{key_id}")
+def delete_api_key(key_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        row = conn.execute("SELECT user_id FROM api_keys WHERE id=?", (key_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="ไม่พบ API Key ที่ระบุ")
+        if user["role"] != "admin" and row["user_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์ลบ API Key นี้")
+        conn.execute("DELETE FROM api_keys WHERE id=?", (key_id,))
+    return {"ok": True}
+
+
+# ==================== OpenAI-Compatible Proxy & OCR (/v1/...) ====================
+@app.options("/v1/{path:path}")
+async def v1_cors_preflight(path: str, request: Request):
+    origin = request.headers.get("origin") or "*"
+    return Response(
+        status_code=204,
+        headers={
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Authorization, X-API-Key, Content-Type",
+            "Access-Control-Max-Age": "600",
+        },
+    )
+
+
+@app.get("/v1/models")
+async def v1_models(request: Request, response: Response):
+    response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
+    resolve_gateway_caller(request)
+    nodes = select_online_nodes()
+    models_set: list[str] = []
+    for n in nodes:
+        for m in str(n.get("supported_models") or "").split(","):
+            ms = m.strip()
+            if ms and ms not in models_set:
+                models_set.append(ms)
+    if not models_set:
+        models_set = ["qwen2.5-7b", "llama-3.1-8b", "typhoon-ocr"]
+    now_ts = int(time.time())
+    return {
+        "object": "list",
+        "data": [{"id": m, "object": "model", "created": now_ts, "owned_by": "colab-gateway"} for m in models_set],
+    }
+
+
+@app.post("/v1/chat/completions")
+async def v1_chat_completions(request: Request, response: Response):
+    response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
+    caller = resolve_gateway_caller(request, required_scope="llm")
+    ip = get_client_ip(request)
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body")
+
+    model_name = str(body.get("model") or "qwen2.5-7b")
+    is_stream = bool(body.get("stream", False))
+    msgs = body.get("messages") or []
+    req_preview = json.dumps(msgs[-2:] if isinstance(msgs, list) else msgs, ensure_ascii=False)[:1000]
+
+    nodes = select_online_nodes(model_name=model_name)
+    if not nodes:
+        settings = get_all_settings()
+        if settings.get("fallback_enabled") == "true" and settings.get("fallback_api_key"):
+            t0 = time.perf_counter()
+            sc, data = await call_gemini_fallback(body, settings["fallback_api_key"])
+            lat = (time.perf_counter() - t0) * 1000.0
+            usage = data.get("usage") if isinstance(data, dict) else {}
+            log_gateway_request(
+                api_key_id=caller["api_key_id"],
+                user_id=caller["user_id"],
+                node_id=None,
+                endpoint="/v1/chat/completions",
+                model_name=f"fallback:{model_name}",
+                status_code=sc,
+                latency_ms=lat,
+                prompt_tokens=int((usage or {}).get("prompt_tokens") or 0),
+                completion_tokens=int((usage or {}).get("completion_tokens") or 0),
+                request_preview=req_preview,
+                response_preview=json.dumps(data, ensure_ascii=False)[:1000],
+                error_message="" if sc < 400 else str(data.get("error") or "")[:500],
+                client_ip=ip,
+            )
+            return JSONResponse(status_code=sc, content=data, headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"})
+
+        log_gateway_request(
+            api_key_id=caller["api_key_id"],
+            user_id=caller["user_id"],
+            node_id=None,
+            endpoint="/v1/chat/completions",
+            model_name=model_name,
+            status_code=503,
+            latency_ms=0,
+            request_preview=req_preview,
+            error_message="No online Colab GPU nodes available",
+            client_ip=ip,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": {
+                    "message": "ขณะนี้ยังไม่มี Colab GPU Node ออนไลน์ กรุณารันสคริปต์ Colab Worker หรือเปิดใช้ External Fallback ในหน้า Settings",
+                    "type": "service_unavailable",
+                    "code": "no_online_nodes",
+                }
+            },
+            headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+        )
+
+    if is_stream:
+        node = nodes[0]
+        return StreamingResponse(
+            stream_colab_chat(
+                node["tunnel_url"],
+                body,
+                api_key_id=caller["api_key_id"],
+                user_id=caller["user_id"],
+                node_id=node["id"],
+                model_name=model_name,
+                req_preview=req_preview,
+                client_ip=ip,
+            ),
+            media_type="text/event-stream",
+            headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+        )
+
+    last_err = "Upstream Colab node error"
+    for node in nodes:
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=8.0)) as client:
+                upstream = await client.post(node["tunnel_url"].rstrip("/") + "/v1/chat/completions", json=body)
+            lat = (time.perf_counter() - t0) * 1000.0
+            try:
+                data = upstream.json()
+            except Exception:
+                data = {"error": {"message": upstream.text[:500]}}
+
+            if upstream.status_code < 500:
+                usage = data.get("usage") if isinstance(data, dict) else {}
+                with db_session() as conn:
+                    conn.execute("UPDATE colab_nodes SET latency_ms=? WHERE id=?", (round(lat, 1), node["id"]))
+                log_gateway_request(
+                    api_key_id=caller["api_key_id"],
+                    user_id=caller["user_id"],
+                    node_id=node["id"],
+                    endpoint="/v1/chat/completions",
+                    model_name=model_name,
+                    status_code=upstream.status_code,
+                    latency_ms=lat,
+                    prompt_tokens=int((usage or {}).get("prompt_tokens") or 0),
+                    completion_tokens=int((usage or {}).get("completion_tokens") or 0),
+                    request_preview=req_preview,
+                    response_preview=json.dumps(data, ensure_ascii=False)[:1000],
+                    error_message="" if upstream.status_code < 400 else str(data)[:500],
+                    client_ip=ip,
+                )
+                return JSONResponse(
+                    status_code=upstream.status_code,
+                    content=data,
+                    headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+                )
+            last_err = f"Node {node['node_name']} returned HTTP {upstream.status_code}"
+        except Exception as e:
+            last_err = f"Node {node['node_name']}: {e}"
+            continue
+
+    log_gateway_request(
+        api_key_id=caller["api_key_id"],
+        user_id=caller["user_id"],
+        node_id=nodes[0]["id"],
+        endpoint="/v1/chat/completions",
+        model_name=model_name,
+        status_code=502,
+        latency_ms=0,
+        request_preview=req_preview,
+        error_message=last_err,
+        client_ip=ip,
+    )
+    return JSONResponse(
+        status_code=502,
+        content={"error": {"message": last_err, "type": "bad_gateway"}},
+        headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+    )
+
+
+@app.post("/v1/ocr/extract")
+async def v1_ocr_extract(request: Request, response: Response):
+    response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
+    caller = resolve_gateway_caller(request, required_scope="ocr")
+    ip = get_client_ip(request)
+    ctype = request.headers.get("content-type", "").lower()
+
+    file_bytes: Optional[bytes] = None
+    filename = "document.png"
+    json_payload: Optional[dict[str, Any]] = None
+    req_preview = ""
+
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        up = form.get("file")
+        if up is None or not hasattr(up, "read"):
+            raise HTTPException(status_code=400, detail="กรุณาแนบไฟล์ในฟิลด์ 'file'")
+        file_bytes = await up.read(10 * 1024 * 1024 + 1)
+        if len(file_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="ไฟล์มีขนาดเกิน 10 MB")
+        filename = getattr(up, "filename", "document.png") or "document.png"
+        req_preview = f"multipart file={filename} ({len(file_bytes)} bytes)"
+    else:
+        try:
+            json_payload = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบ JSON ไม่ถูกต้อง")
+        req_preview = f"json_ocr keys={list(json_payload.keys()) if isinstance(json_payload, dict) else []}"
+
+    nodes = select_online_nodes(require_ocr=True)
+    if not nodes:
+        log_gateway_request(
+            api_key_id=caller["api_key_id"],
+            user_id=caller["user_id"],
+            node_id=None,
+            endpoint="/v1/ocr/extract",
+            model_name="ocr",
+            status_code=503,
+            latency_ms=0,
+            request_preview=req_preview,
+            error_message="No online OCR Colab nodes available",
+            client_ip=ip,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={"error": {"message": "ขณะนี้ยังไม่มี Colab OCR Node ออนไลน์ กรุณาเชื่อมต่อ Colab Worker ก่อนใช้งาน"}},
+            headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+        )
+
+    last_err = "OCR upstream failed"
+    for node in nodes:
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=8.0)) as client:
+                url = node["tunnel_url"].rstrip("/") + "/v1/ocr/extract"
+                if file_bytes is not None:
+                    upstream = await client.post(url, files={"file": (filename, file_bytes)})
+                else:
+                    upstream = await client.post(url, json=json_payload)
+            lat = (time.perf_counter() - t0) * 1000.0
+            try:
+                data = upstream.json()
+            except Exception:
+                data = {"text": upstream.text[:2000]}
+
+            if upstream.status_code < 500:
+                log_gateway_request(
+                    api_key_id=caller["api_key_id"],
+                    user_id=caller["user_id"],
+                    node_id=node["id"],
+                    endpoint="/v1/ocr/extract",
+                    model_name="ocr",
+                    status_code=upstream.status_code,
+                    latency_ms=lat,
+                    request_preview=req_preview,
+                    response_preview=json.dumps(data, ensure_ascii=False)[:1000],
+                    client_ip=ip,
+                )
+                return JSONResponse(
+                    status_code=upstream.status_code,
+                    content=data,
+                    headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+                )
+            last_err = f"Node {node['node_name']} returned HTTP {upstream.status_code}"
+        except Exception as e:
+            last_err = f"Node {node['node_name']}: {e}"
+            continue
+
+    log_gateway_request(
+        api_key_id=caller["api_key_id"],
+        user_id=caller["user_id"],
+        node_id=nodes[0]["id"],
+        endpoint="/v1/ocr/extract",
+        model_name="ocr",
+        status_code=502,
+        latency_ms=0,
+        request_preview=req_preview,
+        error_message=last_err,
+        client_ip=ip,
+    )
+    return JSONResponse(status_code=502, content={"error": {"message": last_err}})
+
+
+# ==================== Admin: Users, Settings & Alert Webhooks ====================
+@app.get("/api/admin/users")
+def admin_list_users(_: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT id, username, email, full_name, role, is_active, failed_attempts, last_login, created_at FROM users ORDER BY id DESC"
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["is_active"] = bool(d.get("is_active", 1))
+        out.append(d)
+    return {"users": out}
+
+
+@app.patch("/api/admin/users/{user_id}")
+def admin_update_user(user_id: int, payload: AdminUserUpdateIn, admin: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="ไม่พบผู้ใช้ที่ระบุ")
+        updates: list[str] = []
+        params: list[Any] = []
+        if payload.role is not None:
+            if user_id == admin["id"] and payload.role != "admin":
+                raise HTTPException(status_code=400, detail="ไม่สามารถลดสิทธิ์บัญชี Admin ของตัวเองได้")
+            updates.append("role=?")
+            params.append(payload.role)
+        if payload.is_active is not None:
+            if user_id == admin["id"] and not payload.is_active:
+                raise HTTPException(status_code=400, detail="ไม่สามารถระงับบัญชีตัวเองได้")
+            updates.append("is_active=?")
+            params.append(1 if payload.is_active else 0)
+            if payload.is_active:
+                updates.append("failed_attempts=0, locked_until=NULL")
+        if payload.full_name is not None:
+            updates.append("full_name=?")
+            params.append(payload.full_name.strip())
+        if payload.reset_password:
+            pw_err = validate_password_strength(payload.reset_password)
+            if pw_err:
+                raise HTTPException(status_code=400, detail=pw_err)
+            updates.append("password_hash=?")
+            params.append(hash_password(payload.reset_password))
+        if updates:
+            params.append(user_id)
+            conn.execute(f"UPDATE users SET {', '.join(updates)} WHERE id=?", params)
+    return {"ok": True}
+
+
+@app.get("/api/admin/settings")
+def admin_get_settings(_: dict[str, Any] = Depends(require_admin)):
+    s = get_all_settings()
+    return {
+        "lb_strategy": s.get("lb_strategy", "least_latency"),
+        "alert_webhook_url": s.get("alert_webhook_url", ""),
+        "alert_webhook_type": s.get("alert_webhook_type", "discord"),
+        "fallback_enabled": s.get("fallback_enabled", "false") == "true",
+        "fallback_provider": s.get("fallback_provider", "gemini"),
+        "has_fallback_api_key": bool(s.get("fallback_api_key")),
+        "retention_days": int(s.get("retention_days", "30") or "30"),
+    }
+
+
+@app.patch("/api/admin/settings")
+def admin_update_settings(payload: SettingsUpdateIn, _: dict[str, Any] = Depends(require_admin)):
+    if payload.lb_strategy is not None:
+        set_setting("lb_strategy", payload.lb_strategy)
+    if payload.alert_webhook_url is not None:
+        set_setting("alert_webhook_url", payload.alert_webhook_url.strip())
+    if payload.alert_webhook_type is not None:
+        set_setting("alert_webhook_type", payload.alert_webhook_type)
+    if payload.fallback_enabled is not None:
+        set_setting("fallback_enabled", "true" if payload.fallback_enabled else "false")
+    if payload.fallback_provider is not None:
+        set_setting("fallback_provider", payload.fallback_provider.strip())
+    if payload.fallback_api_key is not None and payload.fallback_api_key.strip():
+        set_setting("fallback_api_key", payload.fallback_api_key.strip())
+    if payload.retention_days is not None:
+        set_setting("retention_days", str(payload.retention_days))
+    return {"ok": True}
+
+
+@app.post("/api/admin/test-webhook")
+async def admin_test_webhook(payload: TestWebhookIn, _: dict[str, Any] = Depends(require_admin)):
+    res = await send_alert_webhook(
+        title="Test Alert — AI API Gateway",
+        message="การเชื่อมต่อ Alert Webhook ทำงานปกติ! ระบบพร้อมแจ้งเตือนเมื่อ Colab Node หลุดหรือ VRAM เกิน 90%",
+        severity="ok",
+        override_url=payload.alert_webhook_url or "",
+        override_type=payload.alert_webhook_type or "",
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("detail") or f"Webhook returned HTTP {res.get('status_code')}")
+    return res
+
+
+# ==================== Static SPA Frontend ====================
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def serve_index():
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        return JSONResponse({"ok": True, "app": APP_NAME, "version": APP_VERSION})
+    return FileResponse(str(index_path))

@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="th" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" id="meta-theme-color" content="#000000" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>AI API Gateway &amp; App Monitor — nutthawut.dev</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=1" />
+</head>
+<body>
+  <!-- Dynamic Island-style Toast Container (Top-Center) -->
+  <div id="toast-container" class="island-toast-container" aria-live="polite"></div>
+
+  <!-- Auth View -->
+  <div id="auth-view" class="auth-shell hidden">
+    <button class="icon-btn glass auth-theme-btn" id="auth-theme-toggle" onclick="toggleTheme()" title="สลับโหมดสี" aria-label="สลับโหมดสี"></button>
+    <div class="auth-card glass">
+      <div class="auth-brand">
+        <div class="brand-mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div>
+          <h1>AI API Gateway</h1>
+          <p class="muted">Colab GPU Orchestrator &amp; App Monitor</p>
+        </div>
+      </div>
+
+      <div class="ios-segmented auth-segmented" role="tablist">
+        <button id="tab-login" class="seg-btn active" role="tab" onclick="switchAuthTab('login')">เข้าสู่ระบบ</button>
+        <button id="tab-register" class="seg-btn" role="tab" onclick="switchAuthTab('register')">สมัครสมาชิก</button>
+      </div>
+
+      <form id="login-form" class="form-stack" onsubmit="handleLogin(event)">
+        <div class="field">
+          <label for="login-username">ชื่อผู้ใช้ หรือ อีเมล</label>
+          <input type="text" id="login-username" required autocomplete="username" placeholder="เช่น nutthawut10" />
+        </div>
+        <div class="field">
+          <label for="login-password">รหัสผ่าน</label>
+          <input type="password" id="login-password" required autocomplete="current-password" placeholder="••••••••" />
+        </div>
+        <button type="submit" class="btn btn-primary btn-pill btn-full" id="login-btn">เข้าสู่ระบบ</button>
+      </form>
+
+      <form id="register-form" class="form-stack hidden" onsubmit="handleRegister(event)">
+        <div class="field">
+          <label for="reg-username">ชื่อผู้ใช้ (Username)</label>
+          <input type="text" id="reg-username" required placeholder="ภาษาอังกฤษ ตัวเลข (3-32 ตัว)" />
+        </div>
+        <div class="field">
+          <label for="reg-fullname">ชื่อ-นามสกุล</label>
+          <input type="text" id="reg-fullname" placeholder="ชื่อสำหรับแสดงในระบบ" />
+        </div>
+        <div class="field">
+          <label for="reg-email">อีเมล</label>
+          <input type="email" id="reg-email" required placeholder="you@example.com" />
+        </div>
+        <div class="field">
+          <label for="reg-password">รหัสผ่าน (อย่างน้อย 8 ตัว)</label>
+          <input type="password" id="reg-password" required minlength="8" placeholder="••••••••" />
+        </div>
+        <button type="submit" class="btn btn-primary btn-pill btn-full" id="reg-btn">สมัครสมาชิก</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden" onclick="toggleSidebar(false)"></div>
+
+    <!-- Frosted Floating Desktop Sidebar -->
+    <aside id="sidebar" class="sidebar glass">
+      <div class="sidebar-top">
+        <div class="sidebar-header">
+          <div class="brand-row">
+            <div class="brand-mark sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+                <path d="M2 17l10 5 10-5"/>
+                <path d="M2 12l10 5 10-5"/>
+              </svg>
+            </div>
+            <div>
+              <div class="brand-title">AI Gateway</div>
+              <div class="brand-sub">ai.nutthawut.dev</div>
+            </div>
+          </div>
+          <button class="icon-btn close-sidebar-btn" onclick="toggleSidebar(false)" aria-label="ปิดเมนู">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+
+        <nav class="sidebar-nav" aria-label="เมนูหลัก">
+          <button class="nav-item active" data-page="dashboard" onclick="navigate('dashboard')">
+            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>
+            <span>Monitor Dashboard</span>
+          </button>
+          <button class="nav-item" data-page="nodes" onclick="navigate('nodes')">
+            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span>
+            <span>Colab GPU Nodes</span>
+          </button>
+          <button class="nav-item" data-page="keys" onclick="navigate('keys')">
+            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/><path d="m16 7 2 2"/></svg></span>
+            <span>API Keys &amp; Quota</span>
+          </button>
+          <button class="nav-item" data-page="playground" onclick="navigate('playground')">
+            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>
+            <span>AI Playground</span>
+          </button>
+          <button class="nav-item" data-page="settings" onclick="navigate('settings')">
+            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></span>
+            <span>Settings &amp; Admin</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="avatar" id="sidebar-avatar">N</div>
+          <div class="user-info">
+            <div class="user-name" id="sidebar-username">-</div>
+            <div class="user-role" id="sidebar-role">-</div>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <button class="btn btn-ghost btn-pill btn-sm" onclick="openPasswordModal()">รหัสผ่าน</button>
+          <button class="btn btn-danger-ghost btn-pill btn-sm" onclick="handleLogout()">ออก</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <!-- Frosted Sticky Topbar -->
+      <header class="topbar glass">
+        <div class="topbar-left">
+          <button class="icon-btn menu-btn" onclick="toggleSidebar(true)" aria-label="เปิดเมนู">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+          </button>
+          <div class="topbar-status-pill">
+            <span class="status-dot ok" id="gw-status-dot"></span>
+            <span id="topbar-page-title">Monitor Dashboard</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <a href="https://db.nutthawut.dev" target="_blank" rel="noopener" class="btn btn-ghost btn-pill btn-sm hide-xs">DB Studio ↗</a>
+          <button class="icon-btn" id="theme-toggle-btn" onclick="toggleTheme()" title="สลับโหมดสี" aria-label="สลับโหมดสี"></button>
+        </div>
+      </header>
+
+      <!-- Pages Content -->
+      <main class="content">
+        <!-- PAGE 1: MONITOR DASHBOARD -->
+        <section id="page-dashboard" class="page">
+          <div class="page-head">
+            <div>
+              <h2>AI Gateway &amp; App Monitor</h2>
+              <p class="muted small">ติดตามสถานะเซิร์ฟเวอร์, Colab GPU Nodes, ปริมาณทราฟฟิก และ Request Logs แบบเรียลไทม์ (+07)</p>
+            </div>
+            <div class="head-actions">
+              <div class="ios-segmented sm" role="tablist">
+                <button class="seg-btn active" data-range="1h" onclick="setDashRange('1h')">1ชม.</button>
+                <button class="seg-btn" data-range="24h" onclick="setDashRange('24h')">24ชม.</button>
+                <button class="seg-btn" data-range="7d" onclick="setDashRange('7d')">7วัน</button>
+              </div>
+              <label class="ios-switch-wrap">
+                <input type="checkbox" id="dash-auto-toggle" class="ios-switch-input" checked onchange="toggleAutoRefresh()" />
+                <span class="ios-switch"></span>
+                <span class="ios-switch-label hide-xs">Live</span>
+              </label>
+              <button class="icon-btn" onclick="refreshDashboard(true)" title="รีเฟรช">
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Bento KPI Row (5 metrics) -->
+          <div class="kpi-grid-5">
+            <div class="bento-card glass kpi-card">
+              <div class="kpi-label">Requests วันนี้</div>
+              <div class="kpi-val tabular" id="kpi-reqs">-</div>
+              <div class="kpi-sub">Total API Calls</div>
+            </div>
+            <div class="bento-card glass kpi-card">
+              <div class="kpi-label">Active Colab Nodes</div>
+              <div class="kpi-val tabular" id="kpi-nodes">-</div>
+              <div class="kpi-sub" id="kpi-nodes-sub">GPU Workers</div>
+            </div>
+            <div class="bento-card glass kpi-card">
+              <div class="kpi-label">Success Rate</div>
+              <div class="kpi-val tabular" id="kpi-success">-</div>
+              <div class="kpi-sub">HTTP 2xx Ratio</div>
+            </div>
+            <div class="bento-card glass kpi-card">
+              <div class="kpi-label">Avg Latency</div>
+              <div class="kpi-val tabular" id="kpi-latency">-</div>
+              <div class="kpi-sub">End-to-End ms</div>
+            </div>
+            <div class="bento-card glass kpi-card">
+              <div class="kpi-label">Tokens Used</div>
+              <div class="kpi-val tabular" id="kpi-tokens">-</div>
+              <div class="kpi-sub">Prompt + Completion</div>
+            </div>
+          </div>
+
+          <!-- Built-in Server & App Monitor Bento Card -->
+          <div class="bento-card glass">
+            <div class="card-head wrap-head">
+              <div>
+                <h3>Server &amp; Apps Live Monitor</h3>
+                <p class="muted small" id="host-uptime-meta">กำลังตรวจสอบสถานะบริการและทรัพยากรเครื่อง...</p>
+              </div>
+              <button class="btn btn-ghost btn-pill btn-sm" onclick="loadAppMonitor()">ตรวจสอบทันที</button>
+            </div>
+            <div class="app-monitor-grid">
+              <div id="apps-health-list" class="apps-health-list"></div>
+              <div id="host-resources-box" class="host-resources-box"></div>
+            </div>
+          </div>
+
+          <!-- Colab GPU Node Live Cards -->
+          <div class="bento-card glass">
+            <div class="card-head wrap-head">
+              <h3>Colab GPU Workers (Live Telemetry)</h3>
+              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="navigate('nodes');openCreateNodeModal()">+ เพิ่ม Colab Node</button>
+            </div>
+            <div id="dash-nodes-grid" class="nodes-grid"></div>
+          </div>
+
+          <!-- Chart.js Rounded Bento Charts -->
+          <div class="charts-grid">
+            <div class="bento-card glass">
+              <div class="card-head">
+                <h3>Traffic &amp; Error Rate</h3>
+                <span class="badge badge-info" id="chart-range-badge">1h</span>
+              </div>
+              <div class="chart-box"><canvas id="chart-traffic"></canvas></div>
+            </div>
+            <div class="bento-card glass">
+              <div class="card-head">
+                <h3>Usage by Model</h3>
+                <span class="badge badge-muted">Requests</span>
+              </div>
+              <div class="chart-box"><canvas id="chart-models"></canvas></div>
+            </div>
+          </div>
+
+          <!-- Live Request Logs Table -->
+          <div class="bento-card glass">
+            <div class="card-head wrap-head">
+              <h3>Live Request Logs</h3>
+              <div class="row-gap">
+                <input type="text" id="log-search" class="input-sm" placeholder="ค้นหา model, endpoint, IP..." oninput="debounceLoadLogs()" />
+                <select id="log-status-filter" class="input-sm" onchange="loadLogs()">
+                  <option value="">ทุกสถานะ</option>
+                  <option value="2xx">2xx Success</option>
+                  <option value="4xx">4xx Client Err</option>
+                  <option value="5xx">5xx Server Err</option>
+                </select>
+              </div>
+            </div>
+            <p class="muted small" style="margin:-0.3rem 0 0.6rem;">คลิกที่แถวเพื่อเปิด Slide-over Drawer ดูรายละเอียด Request / Response / Error Trace</p>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>เวลา (+07)</th><th>Endpoint</th><th>Model</th><th>Status</th><th>Latency</th><th>Tokens</th><th>IP</th></tr></thead>
+                <tbody id="logs-body"><tr><td colspan="7" class="center muted">กำลังโหลด...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 2: COLAB NODE ORCHESTRATOR -->
+        <section id="page-nodes" class="page hidden">
+          <div class="page-head">
+            <div>
+              <h2>Colab GPU Node Orchestrator</h2>
+              <p class="muted small">จัดการ Google Colab GPU Workers, Tunnel URL, Maintenance Mode และสร้างสคริปต์เชื่อมต่อแบบ 1-Click</p>
+            </div>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-pill btn-sm" onclick="loadNodesPage()">รีเฟรช</button>
+              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="openCreateNodeModal()">+ เพิ่ม Colab Node</button>
+            </div>
+          </div>
+
+          <div id="nodes-page-grid" class="nodes-grid"></div>
+        </section>
+
+        <!-- PAGE 3: API KEYS & QUOTA -->
+        <section id="page-keys" class="page hidden">
+          <div class="page-head">
+            <div>
+              <h2>API Keys &amp; Rate-Limit Quotas</h2>
+              <p class="muted small">สร้างและจัดการ API Key (`sk-gw-...`) พร้อมจำกัดสิทธิ์ `llm` / `ocr` และโควต้า RPM / RPD</p>
+            </div>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-pill btn-sm" onclick="loadKeysPage()">รีเฟรช</button>
+              <button class="btn btn-primary btn-pill btn-sm" onclick="openCreateKeyModal()">+ สร้าง API Key</button>
+            </div>
+          </div>
+
+          <div class="bento-card glass">
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>ชื่อ Key</th><th>Prefix</th><th>Scopes</th><th>RPM / RPD</th><th>ใช้ล่าสุด (+07)</th><th>หมดอายุ</th><th>Active</th><th>จัดการ</th></tr></thead>
+                <tbody id="keys-body"><tr><td colspan="8" class="center muted">กำลังโหลด...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 4: AI PLAYGROUND & SNIPPETS -->
+        <section id="page-playground" class="page hidden">
+          <div class="page-head">
+            <div>
+              <h2>AI Playground &amp; Integration Snippets</h2>
+              <p class="muted small">ทดสอบยิง OpenAI-Compatible Chat Completions, OCR Extractor และคัดลอกโค้ดเชื่อมต่อ</p>
+            </div>
+            <div class="ios-segmented sm" role="tablist">
+              <button class="seg-btn active" id="pgtab-chat" onclick="switchPlaygroundTab('chat')">Chat LLM</button>
+              <button class="seg-btn" id="pgtab-ocr" onclick="switchPlaygroundTab('ocr')">OCR Extractor</button>
+              <button class="seg-btn" id="pgtab-code" onclick="switchPlaygroundTab('code')">Code Snippets</button>
+            </div>
+          </div>
+
+          <!-- Chat LLM Panel -->
+          <div id="pg-panel-chat" class="bento-card glass form-stack">
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="pg-model">Model</label>
+                <select id="pg-model"><option value="llama3">llama3 (Default)</option></select>
+              </div>
+              <div class="field">
+                <label for="pg-temp">Temperature (<span id="pg-temp-val">0.7</span>)</label>
+                <input type="range" id="pg-temp" min="0" max="1.5" step="0.1" value="0.7" oninput="$('pg-temp-val').textContent=this.value" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="pg-system">System Prompt (ไม่บังคับ)</label>
+              <input type="text" id="pg-system" placeholder="You are a helpful AI assistant." />
+            </div>
+            <div class="field">
+              <label for="pg-prompt">Prompt</label>
+              <textarea id="pg-prompt" rows="4" placeholder="พิมพ์ข้อความทดสอบที่นี่... เช่น สรุปประโยชน์ของ AI API Gateway 3 ข้อ"></textarea>
+            </div>
+            <div class="row-gap" style="justify-content:space-between;">
+              <span class="muted small tabular" id="pg-chat-meta">พร้อมทดสอบ</span>
+              <button class="btn btn-primary btn-pill" id="pg-chat-btn" onclick="runChatPlayground()">ส่งข้อความ (Send)</button>
+            </div>
+            <pre class="code-block wrap mono" id="pg-chat-output">ผลลัพธ์จาก LLM จะแสดงที่นี่...</pre>
+          </div>
+
+          <!-- OCR Extractor Panel -->
+          <div id="pg-panel-ocr" class="bento-card glass form-stack hidden">
+            <div class="field">
+              <label for="pg-ocr-file">อัปโหลดไฟล์รูปภาพหรือ PDF (JPG, PNG, WEBP, PDF)</label>
+              <input type="file" id="pg-ocr-file" accept="image/*,.pdf" />
+            </div>
+            <div class="row-gap" style="justify-content:space-between;">
+              <span class="muted small tabular" id="pg-ocr-meta">รองรับการส่งต่อให้ Colab OCR Node</span>
+              <button class="btn btn-primary btn-pill" id="pg-ocr-btn" onclick="runOcrPlayground()">สกัดข้อความ (Extract OCR)</button>
+            </div>
+            <pre class="code-block wrap mono" id="pg-ocr-output">ผลลัพธ์ OCR จะแสดงที่นี่...</pre>
+          </div>
+
+          <!-- Code Snippets Panel -->
+          <div id="pg-panel-code" class="bento-card glass form-stack hidden">
+            <div class="card-head wrap-head" style="margin-bottom:0;">
+              <div class="ios-segmented sm" role="tablist">
+                <button class="seg-btn active" id="snip-curl" onclick="switchSnippetLang('curl')">cURL</button>
+                <button class="seg-btn" id="snip-python" onclick="switchSnippetLang('python')">Python (OpenAI SDK)</button>
+                <button class="seg-btn" id="snip-js" onclick="switchSnippetLang('js')">JavaScript</button>
+              </div>
+              <button class="btn btn-ghost btn-pill btn-sm" onclick="copyText($('pg-snippet-pre').textContent, 'คัดลอกโค้ดแล้ว')">คัดลอกโค้ด</button>
+            </div>
+            <pre class="code-block mono" id="pg-snippet-pre"></pre>
+          </div>
+        </section>
+
+        <!-- PAGE 5: SETTINGS & ADMIN -->
+        <section id="page-settings" class="page hidden">
+          <div class="page-head">
+            <div>
+              <h2>Settings &amp; Admin Center</h2>
+              <p class="muted small">ตั้งค่า Load Balancing, Alert Webhooks (Discord/Telegram/LINE), External Fallback และจัดการผู้ใช้</p>
+            </div>
+            <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="saveGatewaySettings()">บันทึกการตั้งค่า</button>
+          </div>
+
+          <div class="bento-card glass form-stack">
+            <h3 style="margin:0;">Routing &amp; Alerting</h3>
+            <div class="ios-settings-group">
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">Load Balancing Strategy</div>
+                  <div class="muted small">กลยุทธ์เลือก Colab Node ออนไลน์ที่ดีที่สุด</div>
+                </div>
+                <select id="set-lb" class="input-sm">
+                  <option value="least_latency">Least Latency (เร็วที่สุด)</option>
+                  <option value="round_robin">Round Robin (สลับเท่ากัน)</option>
+                </select>
+              </div>
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">Alert Webhook Platform</div>
+                  <div class="muted small">แจ้งเตือนเมื่อ Node หลุด (Offline) หรือ VRAM &gt; 90%</div>
+                </div>
+                <select id="set-wh-type" class="input-sm">
+                  <option value="discord">Discord Webhook</option>
+                  <option value="telegram">Telegram Bot Webhook</option>
+                  <option value="line">LINE Notify / Messaging</option>
+                </select>
+              </div>
+              <div class="ios-setting-row" style="flex-direction:column;align-items:stretch;gap:0.5rem;">
+                <div class="row-gap" style="justify-content:space-between;">
+                  <div class="setting-title">Alert Webhook URL</div>
+                  <button class="btn btn-ghost btn-pill btn-xs admin-only hidden" onclick="testAlertWebhook()">ทดสอบส่งแจ้งเตือน</button>
+                </div>
+                <input type="text" id="set-wh-url" class="mono" placeholder="https://discord.com/api/webhooks/..." />
+              </div>
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">External Cloud Fallback (Gemini)</div>
+                  <div class="muted small">สลับไปใช้ Cloud AI อัตโนมัติเมื่อไม่มี Colab Node ออนไลน์</div>
+                </div>
+                <label class="ios-switch-wrap">
+                  <input type="checkbox" id="set-fallback" class="ios-switch-input" />
+                  <span class="ios-switch"></span>
+                </label>
+              </div>
+              <div class="ios-setting-row" style="flex-direction:column;align-items:stretch;gap:0.4rem;">
+                <div class="setting-title">Fallback API Key (Gemini)</div>
+                <input type="password" id="set-fallback-key" class="mono" placeholder="เว้นว่างหากไม่เปลี่ยน" />
+              </div>
+              <div class="ios-setting-row">
+                <div>
+                  <div class="setting-title">Log Retention (วัน)</div>
+                  <div class="muted small">ลบ Request Logs และ Metrics เก่าอัตโนมัติ</div>
+                </div>
+                <input type="number" id="set-retention" class="input-sm" value="30" min="1" max="365" style="width:90px;" />
+              </div>
+            </div>
+          </div>
+
+          <div class="bento-card glass admin-only hidden">
+            <div class="card-head"><h3>Admin User Management</h3></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead><tr><th>ผู้ใช้</th><th>อีเมล</th><th>Role</th><th>สถานะ</th><th>เข้าใช้ล่าสุด</th><th>จัดการ</th></tr></thead>
+                <tbody id="admin-users-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Floating Translucent Bottom Tab Bar (Mobile & Fold 7 <= 520px) -->
+      <nav class="bottom-nav glass" aria-label="แถบนำทางด้านล่าง">
+        <button class="bnav-item active" data-page="dashboard" onclick="navigate('dashboard')">
+          <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>
+          <small>Monitor</small>
+        </button>
+        <button class="bnav-item" data-page="nodes" onclick="navigate('nodes')">
+          <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg></span>
+          <small>Nodes</small>
+        </button>
+        <button class="bnav-item" data-page="keys" onclick="navigate('keys')">
+          <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/></svg></span>
+          <small>Keys</small>
+        </button>
+        <button class="bnav-item" data-page="playground" onclick="navigate('playground')">
+          <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg></span>
+          <small>Play</small>
+        </button>
+        <button class="bnav-item" data-page="settings" onclick="navigate('settings')">
+          <span class="bnav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83"/></svg></span>
+          <small>ตั้งค่า</small>
+        </button>
+      </nav>
+    </div>
+  </div>
+
+  <!-- Slide-over Drawer (Right Panel for Request Log Inspection) -->
+  <div id="drawer-overlay" class="drawer-overlay hidden" onclick="if(event.target===this) closeDrawer()">
+    <aside class="drawer glass" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="drawer-title">Request Log Details</h3>
+        <button class="icon-btn modal-close-btn" onclick="closeDrawer()" aria-label="ปิด">
+          <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- Generic iOS Modal / Bottom Sheet -->
+  <div id="modal-overlay" class="modal-overlay hidden" onclick="if(event.target===this) closeModal()">
+    <div class="modal glass" role="dialog" aria-modal="true">
+      <div class="modal-grabber" aria-hidden="true"></div>
+      <div class="modal-head">
+        <h3 id="modal-title">Modal</h3>
+        <button class="icon-btn modal-close-btn" onclick="closeModal()" aria-label="ปิด">
+          <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=1"></script>
+</body>
+</html>

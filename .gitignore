@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.env
+data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.secrets.env
+.mysql.env
+.DS_Store
+Thumbs.db
+*.log
