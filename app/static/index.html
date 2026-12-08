@@ -228,6 +228,23 @@
             </div>
           </div>
 
+          <!-- Colab Whisper GPU Monitor & Dedicated Audio Worker Card -->
+          <div class="bento-card glass">
+            <div class="card-head wrap-head">
+              <div>
+                <h3>Colab Whisper GPU Monitor (Audio Transcription)</h3>
+                <p class="muted small">ติดตามงานถอดเสียงสดบน Google Colab Tesla T4 GPU (Batched-16), ดูความคืบหน้า, สั่ง Kill หรือสร้างเครื่อง Colab Whisper แยกเฉพาะงานเสียง</p>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-primary btn-pill btn-sm" onclick="createDedicatedWhisperNode()">+ สร้างเครื่อง Colab Whisper โดยเฉพาะ</button>
+                <button class="btn btn-ghost btn-pill btn-sm" onclick="loadWhisperMonitor()">รีเฟรชงานเสียง</button>
+              </div>
+            </div>
+            <div id="whisper-monitor-list" style="margin-top:12px;">
+              <p class="muted small">กำลังโหลดรายการงาน Whisper...</p>
+            </div>
+          </div>
+
           <!-- Local vs Colab Token Limit Monitor Bento Card (v3) -->
           <div class="bento-card glass">
             <div class="card-head wrap-head">
@@ -549,6 +566,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

@@ -1915,6 +1915,88 @@ async function toggleUserActive(id, active) {
   } catch (err) { toast(err.message, 'error'); }
 }
 
+// ==================== Colab Whisper GPU Monitor ====================
+let whisperPollTimer = null;
+
+function fmtMMSS(sec) {
+  const s = Math.max(0, Math.floor(Number(sec || 0)));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+async function loadWhisperMonitor() {
+  const wrap = $('whisper-monitor-list');
+  if (!wrap) return;
+  try {
+    const res = await api('/api/whisper/jobs');
+    const jobs = res.jobs || [];
+    if (!jobs.length) {
+      wrap.innerHTML = `<div class="muted small" style="padding:10px 4px;">ยังไม่มีงานถอดเสียง Whisper ที่รันอยู่ — เมื่ออัปโหลดไฟล์เสียงจาก <strong>sarup.nutthawut.dev</strong> ความคืบหน้าสดบน Colab GPU จะแสดงที่นี่ทันที</div>`;
+    } else {
+      wrap.innerHTML = jobs.map(j => {
+        const isRun = j.status === 'running';
+        const pct = Math.max(0, Math.min(100, Number(j.progress_pct || 0)));
+        const badgeCls = isRun ? 'badge-blue' : j.status === 'completed' ? 'badge-green' : 'badge-red';
+        const statusTxt = isRun ? `กำลังถอดเสียง ${pct}%` : j.status === 'completed' ? 'เสร็จสมบูรณ์' : j.status === 'cancelled' ? 'ถูก Kill แล้ว' : 'ผิดพลาด';
+        const durTxt = j.duration_sec > 0 ? `${fmtMMSS(j.processed_sec)} / ${fmtMMSS(j.duration_sec)}` : '';
+        const mb = j.size_bytes ? `${(j.size_bytes / (1024 * 1024)).toFixed(1)} MB` : '';
+        return `
+          <div style="border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:10px;background:var(--surface-2, rgba(255,255,255,0.03));">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <div style="min-width:0;flex:1;">
+                <strong style="font-size:0.9rem;">${esc(j.filename || j.job_id)}</strong>
+                <span class="muted small mono" style="margin-left:8px;">${esc(j.worker_name || '')} · ${esc(j.device || '')} · ${esc(mb)}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                <span class="badge ${badgeCls}">${esc(statusTxt)}</span>
+                ${isRun ? `<button class="btn btn-danger btn-pill btn-xs" onclick="killWhisperJob('${esc(j.job_id)}')">Kill</button>` : ''}
+              </div>
+            </div>
+            <div style="height:6px;border-radius:99px;background:rgba(128,128,128,0.2);overflow:hidden;margin:6px 0;">
+              <div style="height:100%;width:${pct}%;background:${j.status === 'failed' || j.status === 'cancelled' ? '#ef4444' : '#10b981'};transition:width 0.35s ease;"></div>
+            </div>
+            <div class="muted small" style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span>${esc(j.phase || '')} ${durTxt ? `· ${durTxt}` : ''} ${j.segments_count ? `· ${j.segments_count} ประโยค` : ''}</span>
+              <span class="mono">ใช้เวลา ${Math.round(j.elapsed_sec || 0)} วิ</span>
+            </div>
+            ${j.latest_text ? `<div class="muted small" style="margin-top:4px;font-style:italic;opacity:0.85;">"${esc(j.latest_text)}"</div>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+    if (whisperPollTimer) clearTimeout(whisperPollTimer);
+    if (res.active_count > 0) {
+      whisperPollTimer = setTimeout(loadWhisperMonitor, 3000);
+    }
+  } catch (err) {
+    wrap.innerHTML = `<p class="muted small">ไม่สามารถโหลดข้อมูล Whisper Monitor: ${esc(err.message)}</p>`;
+  }
+}
+
+async function killWhisperJob(jobId) {
+  if (!confirm(`ต้องการสั่ง Kill งานถอดเสียง ${jobId} บน Colab GPU ทันทีใช่หรือไม่?`)) return;
+  try {
+    await api(`/api/whisper/jobs/${encodeURIComponent(jobId)}/kill`, { method: 'POST' });
+    toast('สั่ง Kill งาน Whisper บน Colab GPU เรียบร้อยแล้ว', 'success');
+    loadWhisperMonitor();
+  } catch (err) {
+    toast(`สั่ง Kill ไม่สำเร็จ: ${err.message}`, 'error');
+  }
+}
+
+async function createDedicatedWhisperNode() {
+  try {
+    const res = await api('/api/nodes/create-whisper-preset', { method: 'POST' });
+    const n = res.node;
+    toast(res.created ? `สร้างเครื่อง "${n.node_name}" สำเร็จ! กำลังพาไปหน้า Colab เพื่อโหลด .ipynb` : `มีเครื่อง "${n.node_name}" อยู่แล้ว — พาไปหน้า Colab`, 'success');
+    if (typeof switchView === 'function') switchView('nodes');
+    if (typeof loadNodes === 'function') loadNodes();
+  } catch (err) {
+    toast(`สร้างเครื่องไม่สำเร็จ: ${err.message}`, 'error');
+  }
+}
+
 // ==================== Init ====================
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { closeDrawer(); closeModal(); }
@@ -1927,6 +2009,10 @@ document.addEventListener('keydown', e => {
     const res = await api('/api/auth/me');
     state.user = res.user;
     await bootApp();
+    loadWhisperMonitor();
+    setInterval(() => {
+      if ($('whisper-monitor-list')) loadWhisperMonitor();
+    }, 10000);
   } catch {
     showAuth();
   }
