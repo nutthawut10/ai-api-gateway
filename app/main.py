@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 import json
@@ -9,10 +10,10 @@ import time
 from typing import Any, Optional
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
@@ -20,6 +21,7 @@ from pydantic import BaseModel, Field
 from app.config import (
     APP_NAME,
     APP_VERSION,
+    BASE_DIR,
     COOKIE_NAME,
     COOKIE_SECURE,
     JWT_EXPIRE_HOURS,
@@ -29,6 +31,7 @@ from app.config import (
     STORAGE_DB_NAME,
     STORAGE_ENGINE,
 )
+from app.ws_bridge import node_ws_registry
 from app.database import (
     APP_TZ,
     db_session,
@@ -86,6 +89,8 @@ def _mark_stale_nodes_offline() -> list[dict[str, Any]]:
             (cutoff,),
         ).fetchall()
         for r in rows:
+            if node_ws_registry.is_online(int(r["id"])):
+                continue
             went_offline.append(dict(r))
             conn.execute("UPDATE colab_nodes SET status='OFFLINE' WHERE id=?", (r["id"],))
     return went_offline
@@ -236,6 +241,10 @@ class NodeUpdateIn(BaseModel):
     status: Optional[str] = Field(None, pattern="^(ONLINE|OFFLINE|MAINTENANCE)$")
     priority: Optional[int] = Field(None, ge=1, le=100)
     supported_models: Optional[str] = Field(None, max_length=500)
+
+
+class NodeModelActionIn(BaseModel):
+    model: str = Field(..., min_length=1, max_length=120)
 
 
 class NodeHeartbeatIn(BaseModel):
@@ -445,6 +454,7 @@ def _format_node_public(r: dict[str, Any]) -> dict[str, Any]:
         "vram_percent": v_pct,
         "supported_models": r.get("supported_models") or "",
         "status": r.get("status") or "OFFLINE",
+        "ws_connected": node_ws_registry.is_online(int(r["id"])),
         "priority": int(r.get("priority") or 10),
         "latency_ms": round(float(r.get("latency_ms") or 0), 1),
         "uptime_seconds": int(r.get("uptime_seconds") or 0),
@@ -702,7 +712,8 @@ def update_node(node_id: int, payload: NodeUpdateIn, _: dict[str, Any] = Depends
 
 
 @app.delete("/api/nodes/{node_id}")
-def delete_node(node_id: int, _: dict[str, Any] = Depends(require_admin)):
+async def delete_node(node_id: int, _: dict[str, Any] = Depends(require_admin)):
+    await node_ws_registry.disconnect(node_id)
     with db_session() as conn:
         conn.execute("DELETE FROM colab_nodes WHERE id=?", (node_id,))
     return {"ok": True}
@@ -715,9 +726,26 @@ async def ping_node(node_id: int, _: dict[str, Any] = Depends(require_admin)):
     if not row:
         raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
     node = dict(row)
+
+    # Prefer live WebSocket bridge ping when connected
+    if node_ws_registry.is_online(node_id):
+        t0 = time.perf_counter()
+        try:
+            res = await node_ws_registry.call(node_id, "ping", {}, timeout=15.0)
+            latency = round((time.perf_counter() - t0) * 1000.0, 1)
+            models_csv = str((res or {}).get("supported_models") or node.get("supported_models") or "")
+            with db_session() as conn:
+                conn.execute(
+                    "UPDATE colab_nodes SET latency_ms=?, supported_models=?, last_heartbeat_at=? WHERE id=?",
+                    (latency, models_csv, now_str(), node_id),
+                )
+            return {"ok": True, "ws_online": True, "http_status": 200, "latency_ms": latency, "models": (res or {}).get("models", [])}
+        except Exception as e:
+            return {"ok": False, "ws_online": True, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(e)}
+
     tunnel_url = (node.get("tunnel_url") or "").strip().rstrip("/")
-    if not tunnel_url:
-        raise HTTPException(status_code=400, detail="Node นี้ยังไม่มี Tunnel URL (รอ Colab ส่ง Heartbeat)")
+    if not tunnel_url or tunnel_url.startswith("ws://"):
+        raise HTTPException(status_code=400, detail="Node นี้ยังไม่ได้เชื่อมต่อ (รอ Local Worker หรือ Colab ส่ง Heartbeat)")
 
     t0 = time.perf_counter()
     try:
@@ -730,9 +758,202 @@ async def ping_node(node_id: int, _: dict[str, Any] = Depends(require_admin)):
                 "UPDATE colab_nodes SET latency_ms=?, status=? WHERE id=?",
                 (latency, "ONLINE" if ok and node["status"] != "MAINTENANCE" else node["status"], node_id),
             )
-        return {"ok": ok, "http_status": resp.status_code, "latency_ms": latency}
+        return {"ok": ok, "ws_online": False, "http_status": resp.status_code, "latency_ms": latency}
     except Exception as e:
-        return {"ok": False, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(e)}
+        return {"ok": False, "ws_online": False, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(e)}
+
+
+@app.get("/api/nodes/{node_id}/models")
+async def get_node_models(node_id: int, _: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
+    node = dict(row)
+
+    if node_ws_registry.is_online(node_id):
+        try:
+            res = await node_ws_registry.call(node_id, "list_models", {}, timeout=20.0)
+            models = (res or {}).get("models", [])
+            models_csv = str((res or {}).get("supported_models") or "")
+            if models_csv:
+                with db_session() as conn:
+                    conn.execute("UPDATE colab_nodes SET supported_models=? WHERE id=?", (models_csv, node_id))
+            return {"ok": True, "ws_online": True, "models": models}
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"ไม่สามารถดึงรายการโมเดลจาก Worker ได้: {e}")
+
+    cached = [
+        {"name": m.strip(), "size_gb": 0, "family": "", "parameter_size": "", "modified_at": ""}
+        for m in str(node.get("supported_models") or "").split(",")
+        if m.strip()
+    ]
+    return {"ok": True, "ws_online": False, "models": cached}
+
+
+@app.post("/api/nodes/{node_id}/models/pull")
+async def pull_node_model(node_id: int, payload: NodeModelActionIn, _: dict[str, Any] = Depends(require_admin)):
+    if not node_ws_registry.is_online(node_id):
+        raise HTTPException(status_code=400, detail="Node นี้ไม่ได้เชื่อมต่อผ่าน WebSocket (Offline)")
+    try:
+        res = await node_ws_registry.call(node_id, "pull_model", {"model": payload.model.strip()}, timeout=600.0)
+        models_csv = str((res or {}).get("supported_models") or "")
+        if models_csv:
+            with db_session() as conn:
+                conn.execute("UPDATE colab_nodes SET supported_models=? WHERE id=?", (models_csv, node_id))
+        return {
+            "ok": True,
+            "model": payload.model.strip(),
+            "status": str((res or {}).get("status") or "success"),
+            "models": (res or {}).get("models", []),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"ดาวน์โหลดโมเดลไม่สำเร็จ: {e}")
+
+
+@app.delete("/api/nodes/{node_id}/models/{model_name:path}")
+async def delete_node_model(node_id: int, model_name: str, _: dict[str, Any] = Depends(require_admin)):
+    if not node_ws_registry.is_online(node_id):
+        raise HTTPException(status_code=400, detail="Node นี้ไม่ได้เชื่อมต่อผ่าน WebSocket (Offline)")
+    try:
+        res = await node_ws_registry.call(node_id, "delete_model", {"model": model_name.strip()}, timeout=30.0)
+        models_csv = str((res or {}).get("supported_models") or "")
+        with db_session() as conn:
+            conn.execute("UPDATE colab_nodes SET supported_models=? WHERE id=?", (models_csv, node_id))
+        return {"ok": True, "model": model_name.strip(), "models": (res or {}).get("models", [])}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"ลบโมเดลไม่สำเร็จ: {e}")
+
+
+@app.post("/api/nodes/{node_id}/models/warmup")
+async def warmup_node_model(node_id: int, payload: NodeModelActionIn, _: dict[str, Any] = Depends(require_admin)):
+    if not node_ws_registry.is_online(node_id):
+        raise HTTPException(status_code=400, detail="Node นี้ไม่ได้เชื่อมต่อผ่าน WebSocket (Offline)")
+    try:
+        res = await node_ws_registry.call(node_id, "warmup_model", {"model": payload.model.strip()}, timeout=120.0)
+        return {"ok": True, "model": payload.model.strip(), "latency_ms": float((res or {}).get("latency_ms") or 0)}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Warm-up โมเดลไม่สำเร็จ: {e}")
+
+
+@app.get("/api/nodes/{node_id}/worker-script")
+def download_local_worker_script(node_id: int, _: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT id, node_name FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
+    script_path = BASE_DIR / "local-llm-worker.py"
+    if not script_path.exists():
+        raise HTTPException(status_code=404, detail="ไม่พบไฟล์ local-llm-worker.py บนเซิร์ฟเวอร์")
+    content = script_path.read_text(encoding="utf-8")
+    return PlainTextResponse(
+        content=content,
+        media_type="text/x-python; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="local-llm-worker.py"'},
+    )
+
+
+@app.websocket("/internal/nodes/ws")
+async def node_ws_endpoint(ws: WebSocket):
+    secret = ws.query_params.get("secret", "").strip() or ws.headers.get("x-node-secret", "").strip()
+    if not secret:
+        await ws.close(code=4401, reason="Missing node secret")
+        return
+
+    shash = hash_token(secret)
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM colab_nodes WHERE node_secret_hash=?", (shash,)).fetchone()
+    if not row:
+        await ws.close(code=4403, reason="Invalid node secret")
+        return
+
+    node = dict(row)
+    node_id = int(node["id"])
+    await ws.accept()
+    await node_ws_registry.register(node_id, ws)
+
+    new_status = "MAINTENANCE" if node["status"] == "MAINTENANCE" else "ONLINE"
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE colab_nodes SET status=?, tunnel_url='ws://connected', last_heartbeat_at=? WHERE id=?",
+            (new_status, now_str(), node_id),
+        )
+
+    async def _keepalive():
+        while True:
+            await asyncio.sleep(25)
+            try:
+                await ws.send_text(json.dumps({"type": "ping"}))
+            except Exception:
+                break
+
+    ping_task = asyncio.create_task(_keepalive())
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            mtype = msg.get("type")
+            if mtype == "heartbeat":
+                ts = now_str()
+                v_used = int(msg.get("vram_used_mb") or 0)
+                v_total = int(msg.get("vram_total_mb") or 0)
+                v_pct = round((v_used / v_total) * 100.0, 1) if v_total > 0 else 0.0
+                with db_session() as conn:
+                    cur_row = conn.execute("SELECT status, latency_ms FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+                    st = "MAINTENANCE" if (cur_row and cur_row["status"] == "MAINTENANCE") else "ONLINE"
+                    lat = float(cur_row["latency_ms"] or 0) if cur_row else 0.0
+                    conn.execute(
+                        """
+                        UPDATE colab_nodes
+                        SET tunnel_url='ws://connected', gpu_name=?, vram_used_mb=?, vram_total_mb=?,
+                            supported_models=?, uptime_seconds=?, status=?, last_heartbeat_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            str(msg.get("gpu_name") or "")[:120],
+                            v_used,
+                            v_total,
+                            str(msg.get("supported_models") or "")[:500],
+                            int(msg.get("uptime_seconds") or 0),
+                            st,
+                            ts,
+                            node_id,
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO node_metrics_history (node_id, vram_percent, avg_latency_ms, rpm, recorded_at) VALUES (?, ?, ?, 0, ?)",
+                        (node_id, v_pct, lat, ts),
+                    )
+                if v_pct > 90.0:
+                    last_alert = _VRAM_ALERT_COOLDOWN.get(node_id, 0.0)
+                    if time.monotonic() - last_alert > 600:
+                        _VRAM_ALERT_COOLDOWN[node_id] = time.monotonic()
+                        asyncio.create_task(
+                            send_alert_webhook(
+                                title=f"High Memory/VRAM Warning: {node['node_name']}",
+                                message=f"Worker `{msg.get('gpu_name')}` ใช้หน่วยความจำ {v_pct}% ({v_used}/{v_total} MB)",
+                                severity="warning",
+                            )
+                        )
+            elif mtype == "pong":
+                with db_session() as conn:
+                    conn.execute("UPDATE colab_nodes SET last_heartbeat_at=? WHERE id=?", (now_str(), node_id))
+            elif mtype == "response":
+                node_ws_registry.resolve_response(msg)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        logger.exception("Node WebSocket error node_id=%s", node_id)
+    finally:
+        ping_task.cancel()
+        node_ws_registry.unregister(node_id, ws)
+        with db_session() as conn:
+            cur_row = conn.execute("SELECT status FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+            if cur_row and cur_row["status"] != "MAINTENANCE":
+                conn.execute("UPDATE colab_nodes SET status='OFFLINE' WHERE id=?", (node_id,))
 
 
 @app.post("/internal/nodes/heartbeat")
@@ -987,6 +1208,72 @@ async def v1_chat_completions(request: Request, response: Response):
 
     if is_stream:
         node = nodes[0]
+        if node_ws_registry.is_online(int(node["id"])):
+            t0 = time.perf_counter()
+            try:
+                data = await node_ws_registry.call(int(node["id"]), "chat_completions", body, timeout=120.0)
+                lat = (time.perf_counter() - t0) * 1000.0
+                usage = data.get("usage") if isinstance(data, dict) else {}
+                with db_session() as conn:
+                    conn.execute("UPDATE colab_nodes SET latency_ms=? WHERE id=?", (round(lat, 1), node["id"]))
+                log_gateway_request(
+                    api_key_id=caller["api_key_id"],
+                    user_id=caller["user_id"],
+                    node_id=node["id"],
+                    endpoint="/v1/chat/completions",
+                    model_name=str((data or {}).get("model") or model_name),
+                    status_code=200,
+                    latency_ms=lat,
+                    prompt_tokens=int((usage or {}).get("prompt_tokens") or 0),
+                    completion_tokens=int((usage or {}).get("completion_tokens") or 0),
+                    request_preview=req_preview,
+                    response_preview=json.dumps(data, ensure_ascii=False)[:1000],
+                    client_ip=ip,
+                )
+
+                async def _ws_sse_gen():
+                    content_text = ""
+                    choices = data.get("choices") if isinstance(data, dict) else []
+                    if choices and isinstance(choices[0], dict):
+                        content_text = str((choices[0].get("message") or {}).get("content") or "")
+                    chunk = {
+                        "id": data.get("id", f"chatcmpl-{uuid.uuid4().hex[:10]}"),
+                        "object": "chat.completion.chunk",
+                        "created": data.get("created", int(time.time())),
+                        "model": data.get("model", model_name),
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": content_text}, "finish_reason": None}],
+                    }
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                    done_chunk = {
+                        "id": chunk["id"],
+                        "object": "chat.completion.chunk",
+                        "created": chunk["created"],
+                        "model": chunk["model"],
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                    yield f"data: {json.dumps(done_chunk, ensure_ascii=False)}\n\n".encode("utf-8")
+                    yield b"data: [DONE]\n\n"
+
+                return StreamingResponse(
+                    _ws_sse_gen(),
+                    media_type="text/event-stream",
+                    headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+                )
+            except Exception as e:
+                log_gateway_request(
+                    api_key_id=caller["api_key_id"],
+                    user_id=caller["user_id"],
+                    node_id=node["id"],
+                    endpoint="/v1/chat/completions",
+                    model_name=model_name,
+                    status_code=502,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    request_preview=req_preview,
+                    error_message=str(e),
+                    client_ip=ip,
+                )
+                return JSONResponse(status_code=502, content={"error": {"message": str(e)}}, headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"})
+
         return StreamingResponse(
             stream_colab_chat(
                 node["tunnel_url"],
@@ -1006,6 +1293,32 @@ async def v1_chat_completions(request: Request, response: Response):
     for node in nodes:
         t0 = time.perf_counter()
         try:
+            if node_ws_registry.is_online(int(node["id"])):
+                data = await node_ws_registry.call(int(node["id"]), "chat_completions", body, timeout=120.0)
+                lat = (time.perf_counter() - t0) * 1000.0
+                usage = data.get("usage") if isinstance(data, dict) else {}
+                with db_session() as conn:
+                    conn.execute("UPDATE colab_nodes SET latency_ms=? WHERE id=?", (round(lat, 1), node["id"]))
+                log_gateway_request(
+                    api_key_id=caller["api_key_id"],
+                    user_id=caller["user_id"],
+                    node_id=node["id"],
+                    endpoint="/v1/chat/completions",
+                    model_name=str((data or {}).get("model") or model_name),
+                    status_code=200,
+                    latency_ms=lat,
+                    prompt_tokens=int((usage or {}).get("prompt_tokens") or 0),
+                    completion_tokens=int((usage or {}).get("completion_tokens") or 0),
+                    request_preview=req_preview,
+                    response_preview=json.dumps(data, ensure_ascii=False)[:1000],
+                    client_ip=ip,
+                )
+                return JSONResponse(
+                    status_code=200,
+                    content=data,
+                    headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+                )
+
             async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=8.0)) as client:
                 upstream = await client.post(node["tunnel_url"].rstrip("/") + "/v1/chat/completions", json=body)
             lat = (time.perf_counter() - t0) * 1000.0
@@ -1115,6 +1428,24 @@ async def v1_ocr_extract(request: Request, response: Response):
     for node in nodes:
         t0 = time.perf_counter()
         try:
+            if node_ws_registry.is_online(int(node["id"])):
+                img_b64 = base64.b64encode(file_bytes).decode("ascii") if file_bytes is not None else str((json_payload or {}).get("image_base64") or "")
+                data = await node_ws_registry.call(int(node["id"]), "ocr_extract", {"filename": filename, "image_base64": img_b64}, timeout=120.0)
+                lat = (time.perf_counter() - t0) * 1000.0
+                log_gateway_request(
+                    api_key_id=caller["api_key_id"],
+                    user_id=caller["user_id"],
+                    node_id=node["id"],
+                    endpoint="/v1/ocr/extract",
+                    model_name="ocr",
+                    status_code=200,
+                    latency_ms=lat,
+                    request_preview=req_preview,
+                    response_preview=json.dumps(data, ensure_ascii=False)[:1000],
+                    client_ip=ip,
+                )
+                return JSONResponse(status_code=200, content=data, headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"})
+
             async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=8.0)) as client:
                 url = node["tunnel_url"].rstrip("/") + "/v1/ocr/extract"
                 if file_bytes is not None:

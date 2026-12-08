@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=1" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -107,7 +107,7 @@
           </button>
           <button class="nav-item" data-page="nodes" onclick="navigate('nodes')">
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span>
-            <span>Colab GPU Nodes</span>
+            <span>Colab &amp; Local LLM</span>
           </button>
           <button class="nav-item" data-page="keys" onclick="navigate('keys')">
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/><path d="m16 7 2 2"/></svg></span>
@@ -283,8 +283,8 @@
         <section id="page-nodes" class="page hidden">
           <div class="page-head">
             <div>
-              <h2>Colab GPU Node Orchestrator</h2>
-              <p class="muted small">จัดการ Google Colab GPU Workers, Tunnel URL, Maintenance Mode และสร้างสคริปต์เชื่อมต่อแบบ 1-Click</p>
+              <h2>Colab &amp; Local LLM Nodes</h2>
+              <p class="muted small">จัดการ Google Colab GPU Workers &amp; Local Ollama LLM ผ่าน Outbound WebSocket พร้อมควบคุมโมเดลจากระยะไกล</p>
             </div>
             <div class="head-actions">
               <button class="btn btn-ghost btn-pill btn-sm" onclick="loadNodesPage()">รีเฟรช</button>
@@ -332,11 +332,14 @@
             </div>
           </div>
 
-          <!-- Chat LLM Panel -->
+          <!-- Chat LLM Panel (Multi-Turn) -->
           <div id="pg-panel-chat" class="bento-card glass form-stack">
             <div class="form-grid-2">
               <div class="field">
-                <label for="pg-model">Model</label>
+                <div class="row-gap" style="justify-content:space-between;">
+                  <label for="pg-model">Model (Auto-synced from Online Nodes)</label>
+                  <button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="loadPlaygroundModels(true)">รีเฟรชโมเดล</button>
+                </div>
                 <select id="pg-model"><option value="llama3">llama3 (Default)</option></select>
               </div>
               <div class="field">
@@ -348,15 +351,19 @@
               <label for="pg-system">System Prompt (ไม่บังคับ)</label>
               <input type="text" id="pg-system" placeholder="You are a helpful AI assistant." />
             </div>
+            <div id="pg-chat-history" class="chat-history">
+              <div class="muted small center" style="padding:1.2rem;">เริ่มพิมพ์ข้อความด้านล่างเพื่อคุยกับ Local LLM / Colab Worker แบบ Multi-Turn</div>
+            </div>
             <div class="field">
-              <label for="pg-prompt">Prompt</label>
-              <textarea id="pg-prompt" rows="4" placeholder="พิมพ์ข้อความทดสอบที่นี่... เช่น สรุปประโยชน์ของ AI API Gateway 3 ข้อ"></textarea>
+              <textarea id="pg-prompt" rows="3" placeholder="พิมพ์ข้อความที่นี่... (กด Ctrl+Enter เพื่อส่ง)" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();runChatPlayground();}"></textarea>
             </div>
             <div class="row-gap" style="justify-content:space-between;">
               <span class="muted small tabular" id="pg-chat-meta">พร้อมทดสอบ</span>
-              <button class="btn btn-primary btn-pill" id="pg-chat-btn" onclick="runChatPlayground()">ส่งข้อความ (Send)</button>
+              <div class="row-gap">
+                <button type="button" class="btn btn-ghost btn-pill btn-sm" onclick="clearChatPlayground()">ล้างแชท</button>
+                <button type="button" class="btn btn-primary btn-pill" id="pg-chat-btn" onclick="runChatPlayground()">ส่งข้อความ (Send)</button>
+              </div>
             </div>
-            <pre class="code-block wrap mono" id="pg-chat-output">ผลลัพธ์จาก LLM จะแสดงที่นี่...</pre>
           </div>
 
           <!-- OCR Extractor Panel -->
@@ -516,6 +523,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=1"></script>
+  <script src="/static/app.js?v=2"></script>
 </body>
 </html>

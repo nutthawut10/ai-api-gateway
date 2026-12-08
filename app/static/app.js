@@ -8,6 +8,7 @@ const state = {
   dashData: null,
   nodes: [],
   keys: [],
+  chatHistory: [],
   snippetLang: 'curl',
   logDebounce: null,
 };
@@ -376,7 +377,10 @@ function renderDashNodes(nodes) {
             <div class="node-title">${esc(n.node_name)}</div>
             <div class="muted small">${esc(n.gpu_name || 'Waiting for GPU heartbeat...')}</div>
           </div>
-          <span class="badge ${stCls}">${esc(n.status)}</span>
+          <div class="row-gap">
+            ${n.ws_connected ? '<span class="badge badge-success">WS Bridge Connected</span>' : ''}
+            <span class="badge ${stCls}">${esc(n.status)}</span>
+          </div>
         </div>
         ${renderProgressRow('VRAM', `${vramUsed} / ${n.vram_total_mb || 0} MB (${vramPct}%)`, vramPct)}
         <div class="row-gap" style="justify-content:space-between;">
@@ -519,7 +523,10 @@ async function loadNodesPage() {
               <div class="node-title">${esc(n.node_name)}</div>
               <div class="muted small">${esc(n.gpu_name || 'No GPU reported yet')}</div>
             </div>
-            <span class="badge ${stCls}">${esc(n.status)}</span>
+            <div class="row-gap">
+              ${n.ws_connected ? '<span class="badge badge-success">WS Bridge Connected</span>' : ''}
+              <span class="badge ${stCls}">${esc(n.status)}</span>
+            </div>
           </div>
           ${renderProgressRow('VRAM', `${vramUsed} / ${n.vram_total_mb || 0} MB (${vramPct}%)`, vramPct)}
           <div class="muted small mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(n.tunnel_url || '')}">Tunnel: ${esc(n.tunnel_url || 'Not connected')}</div>
@@ -533,6 +540,8 @@ async function loadNodesPage() {
                 <span class="ios-switch-label">Maintenance</span>
               </label>
               <div class="row-gap">
+                ${n.ws_connected ? `<button class="btn btn-primary btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">จัดการโมเดล</button>` : ''}
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="downloadWorkerScript(${n.id})">local-llm-worker.py</button>
                 <button class="btn btn-ghost btn-pill btn-xs" onclick="pingNode(${n.id})">Test Ping</button>
                 <button class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteNode(${n.id})">ลบ</button>
               </div>
@@ -541,6 +550,106 @@ async function loadNodesPage() {
         </div>
       `;
     }).join('');
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+function downloadWorkerScript(id) {
+  window.open(`/api/nodes/${id}/worker-script`, '_blank');
+}
+
+async function openNodeModelsModal(nodeId, nodeName) {
+  openModal(`จัดการโมเดล Ollama — ${nodeName}`, `
+    <div class="form-stack">
+      <form onsubmit="pullNodeModel(event, ${nodeId})" class="form-stack">
+        <div class="field">
+          <label>Pull / ดาวน์โหลดโมเดลใหม่ลงเครื่อง Local</label>
+          <div class="row-gap" style="flex-wrap:nowrap;">
+            <input type="text" id="pull-model-input" class="mono" placeholder="เช่น qwen2.5:1.5b" required />
+            <button type="submit" class="btn btn-primary btn-pill btn-sm" id="pull-model-btn">Pull Model</button>
+          </div>
+        </div>
+        <div class="chip-row">
+          ${['qwen2.5:1.5b', 'qwen2.5:3b', 'llama3.2:1b', 'gemma3:1b', 'deepseek-r1:1.5b'].map(m =>
+            `<button type="button" class="model-chip" onclick="$('pull-model-input').value='${m}'">${m}</button>`
+          ).join('')}
+        </div>
+      </form>
+      <div class="row-gap" style="justify-content:space-between;">
+        <span class="small muted">โมเดลที่ติดตั้งแล้วบน Node</span>
+        <button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="refreshNodeModels(${nodeId})">รีเฟรชรายการ</button>
+      </div>
+      <div id="node-models-list" class="ios-settings-group"><div class="muted small center" style="padding:1rem;">กำลังโหลดรายการโมเดล...</div></div>
+    </div>
+  `);
+  refreshNodeModels(nodeId);
+}
+
+async function refreshNodeModels(nodeId) {
+  const wrap = $('node-models-list');
+  if (!wrap) return;
+  try {
+    const res = await api(`/api/nodes/${nodeId}/models`);
+    const models = res.models || [];
+    wrap.innerHTML = models.map(m => `
+      <div class="ios-setting-row">
+        <div>
+          <div class="mono" style="font-weight:600;font-size:0.86rem;">${esc(m.name)}</div>
+          <div class="muted small tabular">${m.size_gb ? `${m.size_gb} GB` : ''}${m.parameter_size ? ` • ${esc(m.parameter_size)}` : ''}${m.family ? ` • ${esc(m.family)}` : ''}</div>
+        </div>
+        <div class="row-gap">
+          <button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="warmupNodeModel(${nodeId}, '${esc(m.name)}')">Warm-up</button>
+          <button type="button" class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteNodeModel(${nodeId}, '${esc(m.name)}')">ลบ</button>
+        </div>
+      </div>
+    `).join('') || '<div class="muted small center" style="padding:1rem;">ยังไม่มีโมเดลติดตั้งอยู่</div>';
+  } catch (err) {
+    wrap.innerHTML = `<div class="muted small center" style="padding:1rem;">${esc(err.message)}</div>`;
+  }
+}
+
+async function pullNodeModel(e, nodeId) {
+  e.preventDefault();
+  const model = $('pull-model-input').value.trim();
+  if (!model) return;
+  const btn = $('pull-model-btn');
+  btn.disabled = true;
+  btn.textContent = 'กำลัง Pull...';
+  toast(`กำลังดาวน์โหลดโมเดล ${model} (อาจใช้เวลา 1–3 นาที)...`, 'info');
+  try {
+    await api(`/api/nodes/${nodeId}/models/pull`, {
+      method: 'POST',
+      body: JSON.stringify({ model }),
+    });
+    toast(`ดาวน์โหลดโมเดล ${model} สำเร็จ!`, 'success');
+    $('pull-model-input').value = '';
+    refreshNodeModels(nodeId);
+    loadNodesPage();
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Pull Model';
+  }
+}
+
+async function warmupNodeModel(nodeId, model) {
+  toast(`กำลัง Warm-up โมเดล ${model}...`, 'info');
+  try {
+    const res = await api(`/api/nodes/${nodeId}/models/warmup`, {
+      method: 'POST',
+      body: JSON.stringify({ model }),
+    });
+    toast(`Warm-up ${model} สำเร็จ (${res.latency_ms} ms)`, 'success');
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function deleteNodeModel(nodeId, model) {
+  if (!confirm(`ยืนยันลบโมเดล "${model}" ออกจากเครื่อง Local Ollama?`)) return;
+  try {
+    await api(`/api/nodes/${nodeId}/models/${encodeURIComponent(model)}`, { method: 'DELETE' });
+    toast(`ลบโมเดล ${model} แล้ว`, 'success');
+    refreshNodeModels(nodeId);
+    loadNodesPage();
   } catch (err) { toast(err.message, 'error'); }
 }
 
@@ -562,13 +671,20 @@ async function submitCreateNode(e) {
       body: JSON.stringify({ node_name: $('cn-name').value.trim(), priority: Number($('cn-prio').value) || 10 }),
     });
     const snippet = res.colab_snippet || `# Paste into Google Colab Cell\nNODE_SECRET = "${res.node_secret}"\nGATEWAY_URL = "${window.location.origin}"`;
-    openModal(`สร้าง Node สำเร็จ — One-Click Colab Worker`, `
-      <p class="muted small">คัดลอกโค้ด Python ด้านล่างไปวางใน Google Colab แล้วกด Run เพื่อเชื่อม GPU เข้า Gateway อัตโนมัติ:</p>
+    openModal(`สร้าง Node สำเร็จ — เชื่อมต่อ Colab หรือ Local Ollama`, `
+      <p class="muted small">เลือกเชื่อมต่อได้ 2 แบบ: <strong>Local Ollama (Windows/Linux)</strong> ด้วย <code>local-llm-worker.py</code> หรือวางโค้ดลงใน <strong>Google Colab</strong>:</p>
       <div class="row-gap" style="justify-content:space-between;">
         <span class="badge badge-info mono">Secret: ${esc((res.node_secret || '').slice(0, 14))}...</span>
-        <button class="btn btn-primary btn-pill btn-sm" onclick="copyText($('colab-snippet-pre').textContent, 'คัดลอก Colab Script แล้ว')">คัดลอก Colab Script</button>
+        <div class="row-gap">
+          <button class="btn btn-ghost btn-pill btn-sm" onclick="downloadWorkerScript(${res.id})">ดาวน์โหลด local-llm-worker.py</button>
+          <button class="btn btn-primary btn-pill btn-sm" onclick="copyText($('colab-snippet-pre').textContent, 'คัดลอก Colab Script แล้ว')">คัดลอก Colab Script</button>
+        </div>
       </div>
-      <pre class="code-block mono" id="colab-snippet-pre" style="max-height:360px;">${esc(snippet)}</pre>
+      <div class="field">
+        <label>คำสั่งรันบนเครื่อง Local (Windows PowerShell)</label>
+        <pre class="code-block wrap mono">pip install websockets httpx\n$env:NODE_SECRET="${esc(res.node_secret)}"\npython local-llm-worker.py</pre>
+      </div>
+      <pre class="code-block mono" id="colab-snippet-pre" style="max-height:280px;">${esc(snippet)}</pre>
     `);
     loadNodesPage();
   } catch (err) { toast(err.message, 'error'); }
@@ -693,26 +809,57 @@ function switchPlaygroundTab(tab) {
   if (tab === 'code') renderCodeSnippet();
 }
 
-async function loadPlaygroundModels() {
+async function loadPlaygroundModels(showToast = false) {
   try {
     const res = await api('/v1/models');
     const list = res.data || [];
-    if (list.length) {
-      $('pg-model').innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+    const sel = $('pg-model');
+    if (list.length && sel) {
+      const prev = sel.value;
+      sel.innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+      if (list.some(m => m.id === prev)) sel.value = prev;
     }
+    if (showToast) toast(`โหลดรายการโมเดล ${list.length} รายการแล้ว`, 'success');
   } catch {}
+}
+
+function renderChatHistory() {
+  const wrap = $('pg-chat-history');
+  if (!wrap) return;
+  if (!state.chatHistory.length) {
+    wrap.innerHTML = '<div class="muted small center" style="padding:1.2rem;">เริ่มพิมพ์ข้อความด้านล่างเพื่อคุยกับ Local LLM / Colab Worker แบบ Multi-Turn</div>';
+    return;
+  }
+  wrap.innerHTML = state.chatHistory.map(m => `
+    <div class="chat-bubble ${m.role === 'user' ? 'user' : 'assistant'}">
+      <div>${esc(m.content)}</div>
+      ${m.meta ? `<div class="chat-meta mono">${esc(m.meta)}</div>` : ''}
+    </div>
+  `).join('');
+  wrap.scrollTop = wrap.scrollHeight;
+}
+
+function clearChatPlayground() {
+  state.chatHistory = [];
+  renderChatHistory();
+  $('pg-chat-meta').textContent = 'ล้างประวัติแชทแล้ว';
 }
 
 async function runChatPlayground() {
   const prompt = $('pg-prompt').value.trim();
-  if (!prompt) return toast('กรุณาพิมพ์ Prompt ก่อนส่ง', 'error');
+  if (!prompt) return toast('กรุณาพิมพ์ข้อความก่อนส่ง', 'error');
   const btn = $('pg-chat-btn');
   btn.disabled = true;
-  $('pg-chat-meta').textContent = 'กำลังส่งคำขอไปยัง AI Gateway...';
+  $('pg-prompt').value = '';
+
+  state.chatHistory.push({ role: 'user', content: prompt });
+  renderChatHistory();
+  $('pg-chat-meta').textContent = `กำลังส่งคำขอไปยัง ${$('pg-model').value}...`;
+
   const messages = [];
   const sys = $('pg-system').value.trim();
   if (sys) messages.push({ role: 'system', content: sys });
-  messages.push({ role: 'user', content: prompt });
+  state.chatHistory.forEach(m => messages.push({ role: m.role, content: m.content }));
 
   const t0 = performance.now();
   try {
@@ -728,14 +875,18 @@ async function runChatPlayground() {
     const ms = Math.round(performance.now() - t0);
     const content = res.choices?.[0]?.message?.content ?? JSON.stringify(res, null, 2);
     const tokens = res.usage?.total_tokens ?? '-';
-    $('pg-chat-meta').textContent = `สำเร็จ • ${ms} ms • Tokens: ${tokens}`;
-    $('pg-chat-output').textContent = content;
+    const meta = `${res.model || $('pg-model').value} • ${ms} ms • ${tokens} tokens`;
+    state.chatHistory.push({ role: 'assistant', content, meta });
+    renderChatHistory();
+    $('pg-chat-meta').textContent = `สำเร็จ • ${meta}`;
   } catch (err) {
+    state.chatHistory.push({ role: 'assistant', content: `Error: ${err.message}` });
+    renderChatHistory();
     $('pg-chat-meta').textContent = `ไม่สำเร็จ: ${err.message}`;
-    $('pg-chat-output').textContent = err.message;
     toast(err.message, 'error');
   } finally {
     btn.disabled = false;
+    $('pg-prompt').focus();
   }
 }
 
