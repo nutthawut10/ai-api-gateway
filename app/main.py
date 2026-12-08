@@ -1966,14 +1966,24 @@ async def v1_chat_completions(request: Request, response: Response):
                 error_message="" if sc < 400 else str(data.get("error") or "")[:500],
                 client_ip=ip,
             )
-            if sc < 500 or not nodes or groq_cfg["llm_provider"] == "groq":
+            if sc < 400:
+                return JSONResponse(
+                    status_code=sc,
+                    content=data,
+                    headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
+                )
+            # On Groq 429 (rate limit) or 5xx, automatically fall back to online Colab GPU / Local nodes!
+            if sc in (429, 500, 502, 503, 504) and nodes:
+                if str(body.get("model") or "").lower().startswith(("llama-3.", "qwen/", "openai/gpt-oss", "groq/")):
+                    body["model"] = "qwen2.5:7b"
+            else:
                 return JSONResponse(
                     status_code=sc,
                     content=data,
                     headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
                 )
         except Exception as groq_exc:
-            if not nodes or groq_cfg["llm_provider"] == "groq":
+            if not nodes:
                 log_gateway_request(
                     api_key_id=caller["api_key_id"],
                     user_id=caller["user_id"],
@@ -1991,6 +2001,8 @@ async def v1_chat_completions(request: Request, response: Response):
                     content={"error": {"message": f"Groq Cloud error: {groq_exc}", "type": "bad_gateway"}},
                     headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"},
                 )
+            if str(body.get("model") or "").lower().startswith(("llama-3.", "qwen/", "openai/gpt-oss", "groq/")):
+                body["model"] = "qwen2.5:7b"
 
     if not nodes:
         settings = get_all_settings()
