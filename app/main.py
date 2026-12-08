@@ -1782,6 +1782,14 @@ async def v1_chat_completions(request: Request, response: Response):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON request body")
 
+    if isinstance(body, dict):
+        opts = body.get("options")
+        if not isinstance(opts, dict):
+            opts = {}
+            body["options"] = opts
+        opts.setdefault("num_ctx", 8192)
+        opts.setdefault("repeat_penalty", 1.15)
+
     model_name = str(body.get("model") or "qwen2.5-7b")
     is_stream = bool(body.get("stream", False))
     msgs = body.get("messages") or []
@@ -2148,7 +2156,39 @@ _WHISPER_TOKEN_TO_JOB: dict[str, str] = {}
 _WHISPER_LIVE_JOBS: dict[str, dict[str, Any]] = {}
 
 _COLAB_WHISPER_RUNNER_PY = r'''
-import json, os, subprocess, sys, tempfile, time, traceback, urllib.request
+import json, os, re, subprocess, sys, tempfile, time, traceback, urllib.request
+
+THAI_CORPORATE_PROMPT = (
+    "บันทึกการประชุมภาษาไทย สวัสดีครับทุกท่าน วันนี้เป็นการประชุมหารือเรื่องโครงการ "
+    "การดำเนินงาน พลังงาน เชื้อเพลิง งบประมาณ และสรุปผลการพิจารณา"
+)
+
+def _clean_segment_text(txt, prev_txt=""):
+    s = re.sub(r"\s+", " ", (txt or "")).strip()
+    if not s:
+        return ""
+    # Collapse any substring of 2-25 chars repeated 3+ times consecutively
+    for _ in range(3):
+        s2 = re.sub(r"(.{2,25}?)\1{2,}", r"\1", s)
+        if s2 == s:
+            break
+        s = s2
+    # Collapse consecutive duplicate words/tokens
+    words = s.split(" ")
+    dedup = []
+    for w in words:
+        if not dedup or w != dedup[-1]:
+            dedup.append(w)
+    s = " ".join(dedup).strip()
+    if not s:
+        return ""
+    # Drop garbage loops with abnormally low unique character ratio
+    compact = s.replace(" ", "")
+    if len(compact) >= 18 and (len(set(compact)) / float(len(compact))) < 0.16:
+        return ""
+    if prev_txt and s == prev_txt:
+        return ""
+    return s
 
 def post_json(url, payload, timeout=15):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -2195,12 +2235,16 @@ def main():
             in_path = f_in.name
         urllib.request.urlretrieve(stage_url, in_path)
 
-        report_progress(progress_url, {"phase": "กำลังแปลงไฟล์เสียงเป็น 16kHz WAV (ffmpeg)...", "progress_pct": 12})
+        report_progress(progress_url, {"phase": "กำลังกรองเสียงและแปลงเป็น 16kHz WAV (ffmpeg)...", "progress_pct": 12})
         with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as f_wav:
             wav_path = f_wav.name
 
         proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", in_path, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wav_path],
+            [
+                "ffmpeg", "-y", "-i", in_path, "-vn",
+                "-af", "highpass=f=80,lowpass=f=7600,loudnorm=I=-16:TP=-1.5:LRA=11",
+                "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wav_path,
+            ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600, check=False
         )
         if proc.returncode != 0 or not os.path.isfile(wav_path):
@@ -2212,21 +2256,26 @@ def main():
         except Exception:
             has_cuda = False
 
-        report_progress(progress_url, {"phase": "กำลังโหลดโมเดล faster-whisper-small ลง GPU...", "progress_pct": 18})
+        report_progress(progress_url, {"phase": "กำลังโหลดโมเดล faster-whisper-large-v3-turbo ลง GPU...", "progress_pct": 18})
         model = None
         device = "cpu"
         model_name = "small"
         if has_cuda:
-            for ctype in ("float16", "int8_float16", "int8"):
-                try:
-                    model = WhisperModel("small", device="cuda", compute_type=ctype)
-                    device = f"cuda/{ctype}"
+            for candidate in ("large-v3-turbo", "medium", "small"):
+                for ctype in ("float16", "int8_float16", "int8"):
+                    try:
+                        model = WhisperModel(candidate, device="cuda", compute_type=ctype)
+                        device = f"cuda/{ctype}"
+                        model_name = candidate
+                        break
+                    except Exception:
+                        model = None
+                if model is not None:
                     break
-                except Exception:
-                    model = None
         if model is None:
             model = WhisperModel("small", device="cpu", compute_type="int8")
             device = "cpu/int8"
+            model_name = "small"
 
         with wave.open(wav_path, "rb") as wf:
             nframes = wf.getnframes()
@@ -2235,30 +2284,58 @@ def main():
         audio_np = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         total_dur = max(1.0, float(nframes) / float(sr))
 
-        use_batched = has_cuda and BatchedInferencePipeline is not None
-        engine_mode = "batched-16" if use_batched else "standard"
+        vad_params = {"min_silence_duration_ms": 600, "speech_pad_ms": 300, "threshold": 0.45}
+        common_kwargs = {
+            "language": lang_arg,
+            "beam_size": 5,
+            "best_of": 5,
+            "condition_on_previous_text": False,
+            "repetition_penalty": 1.2,
+            "no_repeat_ngram_size": 3,
+            "compression_ratio_threshold": 2.0,
+            "no_speech_threshold": 0.6,
+            "log_prob_threshold": -1.0,
+            "vad_filter": True,
+            "vad_parameters": vad_params,
+        }
+        if lang_arg in ("th", None):
+            common_kwargs["initial_prompt"] = THAI_CORPORATE_PROMPT
+
+        use_batched = False
+        engine_mode = "standard"
+        if has_cuda and BatchedInferencePipeline is not None:
+            try:
+                pipeline = BatchedInferencePipeline(model=model)
+                batched_kwargs = dict(common_kwargs)
+                batched_kwargs["batch_size"] = 8
+                segs_iter, info = pipeline.transcribe(audio_np, **batched_kwargs)
+                use_batched = True
+                engine_mode = "batched-8"
+            except TypeError:
+                segs_iter, info = model.transcribe(audio_np, **common_kwargs)
+                use_batched = False
+                engine_mode = "standard"
+        else:
+            segs_iter, info = model.transcribe(audio_np, **common_kwargs)
+
         report_progress(progress_url, {
-            "phase": f"กำลังถอดเสียงด้วย GPU ({device} · {engine_mode})...",
+            "phase": f"กำลังถอดเสียงด้วย GPU ({device} · {model_name} · {engine_mode})...",
             "progress_pct": 22,
             "duration_sec": round(total_dur, 1),
             "device": device,
             "model": f"faster-whisper-{model_name}",
         })
 
-        if use_batched:
-            pipeline = BatchedInferencePipeline(model=model)
-            segs_iter, info = pipeline.transcribe(audio_np, batch_size=16, language=lang_arg, beam_size=1, vad_filter=True)
-        else:
-            segs_iter, info = model.transcribe(audio_np, language=lang_arg, beam_size=1, vad_filter=True)
-
         info_dur = float(getattr(info, "duration", 0.0) or total_dur or 1.0)
         segments = []
         lines = []
+        prev_clean = ""
         last_report = time.monotonic()
         for s in segs_iter:
-            txt = (s.text or "").strip()
+            txt = _clean_segment_text(s.text or "", prev_clean)
             if not txt:
                 continue
+            prev_clean = txt
             total = max(0, int(s.start))
             m, sec = divmod(total, 60)
             ts = f"[{m:02d}:{sec:02d}]"
@@ -2270,7 +2347,7 @@ def main():
                 last_report = now_m
                 pct = min(98, max(22, int(22 + (float(s.end) / max(1.0, info_dur)) * 76)))
                 report_progress(progress_url, {
-                    "phase": f"กำลังถอดเสียงบน GPU ({device})",
+                    "phase": f"กำลังถอดเสียงบน GPU ({device} · {model_name})",
                     "progress_pct": pct,
                     "processed_sec": round(float(s.end), 1),
                     "duration_sec": round(info_dur, 1),
