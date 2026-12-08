@@ -457,35 +457,67 @@ async function loadDashboardSummary() {
 async function loadAppMonitor() {
   try {
     const d = await api('/api/monitor/apps');
-    const apps = d.apps || d.services || [];
-    const host = d.host || d.system || {};
-    if ($('host-uptime-meta')) {
-      $('host-uptime-meta').textContent = `Host Uptime: ${formatUptime(host.uptime_seconds)} • Load Avg: ${host.load_1m ?? '-'} / ${host.load_5m ?? '-'}`;
-    }
-    $('apps-health-list').innerHTML = apps.map(a => {
-      const ok = a.ok || a.status === 'ONLINE' || a.status === 'UP' || a.status === 'healthy';
-      return `
+    const servers = d.servers || [];
+    const primary = d.primary || servers[0] || null;
+
+    if (!servers.length || !primary) {
+      if ($('host-uptime-meta')) $('host-uptime-meta').textContent = 'ยังไม่มีเครื่อง Colab GPU / AI Worker เชื่อมต่ออยู่';
+      $('apps-health-list').innerHTML = `
         <div class="app-health-item">
           <div>
-            <div class="app-health-name">${esc(a.name)}</div>
-            <div class="app-health-sub mono">${esc(a.target || a.url || '')}</div>
+            <div class="app-health-name">ยังไม่มีเครื่องที่เชื่อมต่อ</div>
+            <div class="app-health-sub">ไปที่เมนู Colab &amp; Local LLM เพื่อเชื่อมต่อ Google Colab GPU</div>
+          </div>
+          <button class="btn btn-primary btn-pill btn-xs" onclick="navigate('nodes')">ตั้งค่า Colab</button>
+        </div>`;
+      $('host-resources-box').innerHTML = '<div class="muted small">รอรับข้อมูล GPU / RAM / Disk จากเครื่อง Colab...</div>';
+      return;
+    }
+
+    if ($('host-uptime-meta')) {
+      const kind = primary.node_type === 'colab' ? 'Google Colab GPU' : 'Local AI Server';
+      const hostTag = primary.os_user && primary.hostname ? `${primary.os_user}@${primary.hostname}` : (primary.hostname || primary.node_name);
+      const acct = primary.google_account ? ` • ${primary.google_account}` : '';
+      $('host-uptime-meta').textContent = `${kind} (${hostTag}${acct}) • ${primary.os_info || primary.runtime_tier} • Uptime ${formatUptime(primary.uptime_seconds)}`;
+    }
+
+    $('apps-health-list').innerHTML = servers.map(s => {
+      const ok = s.status === 'ONLINE' || s.ws_connected;
+      const colabUrl = buildColabOpenUrl(s);
+      return `
+        <div class="app-health-item" style="grid-column: 1 / -1;">
+          <div style="min-width:0;">
+            <div class="app-health-name">
+              ${esc(s.node_name)}
+              <span class="badge ${s.node_type === 'colab' ? 'badge-warn' : 'badge-info'}" style="margin-left:0.35rem;">${s.node_type === 'colab' ? 'Colab GPU' : 'Local'}</span>
+            </div>
+            <div class="app-health-sub mono">
+              ${esc(s.gpu_name || 'GPU')} • ${esc(s.supported_models || 'ยังไม่มีโมเดล')}${s.google_account ? ` • ${esc(s.google_account)}` : ''}
+            </div>
           </div>
           <div class="row-gap">
-            <span class="mono small muted tabular">${a.latency_ms != null ? `${a.latency_ms}ms` : ''}</span>
-            <span class="badge ${ok ? 'badge-success' : 'badge-danger'}">${ok ? 'ONLINE' : 'DOWN'}</span>
+            ${s.node_type === 'colab' ? `<a href="${esc(colabUrl)}" target="_blank" rel="noopener" class="btn btn-ghost btn-pill btn-xs">เปิด Colab ↗</a>` : ''}
+            ${ok && state.user?.role === 'admin' ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeInspector(${s.id})">เข้าดูเครื่อง</button>` : ''}
+            <span class="badge ${ok ? 'badge-success' : 'badge-danger'}">${ok ? 'ONLINE' : esc(s.status)}</span>
           </div>
         </div>
       `;
-    }).join('') || '<div class="muted small">ไม่มีข้อมูลบริการ</div>';
+    }).join('');
 
-    const cpuPct = Math.min(100, Math.max(0, Number(host.cpu_percent ?? ((Number(host.load_1m || 0) / Math.max(1, Number(host.cpu_cores || 2))) * 100)))).toFixed(0);
-    const ramPct = Math.min(100, Math.max(0, Number(host.ram_percent ?? 0))).toFixed(1);
-    const diskPct = Math.min(100, Math.max(0, Number(host.disk_percent ?? 0))).toFixed(1);
+    const vramMeta = primary.vram_total_mb > 0
+      ? `${Number(primary.vram_used_mb).toLocaleString()} / ${Number(primary.vram_total_mb).toLocaleString()} MB (${Number(primary.vram_percent || 0).toFixed(1)}%)`
+      : 'ไม่พบข้อมูล VRAM';
+    const ramMeta = primary.ram_total_mb > 0
+      ? `${Number(primary.ram_used_mb).toLocaleString()} / ${Number(primary.ram_total_mb).toLocaleString()} MB (${Number(primary.ram_percent || 0).toFixed(1)}%)`
+      : 'รอข้อมูล RAM';
+    const diskMeta = primary.disk_summary || (primary.disk_total_gb > 0
+      ? `${primary.disk_used_gb} / ${primary.disk_total_gb} GB (${Number(primary.disk_percent || 0).toFixed(1)}%)`
+      : 'รอข้อมูล Disk');
 
     $('host-resources-box').innerHTML = `
-      ${renderProgressRow('CPU Load', `${host.load_1m ?? 0} (${cpuPct}%)`, cpuPct)}
-      ${renderProgressRow('Memory (RAM)', `${host.ram_used_mb ?? 0} / ${host.ram_total_mb ?? 0} MB (${ramPct}%)`, ramPct)}
-      ${renderProgressRow('Disk Usage', `${host.disk_used_gb ?? 0} / ${host.disk_total_gb ?? 0} GB (${diskPct}%)`, diskPct)}
+      ${renderProgressRow(`GPU VRAM (${primary.gpu_name || 'GPU'})`, vramMeta, primary.vram_percent || 0)}
+      ${renderProgressRow(`System RAM (${primary.cpu_cores ? primary.cpu_cores + ' vCPU' : 'Host'})`, ramMeta, primary.ram_percent || 0)}
+      ${renderProgressRow('Disk Usage (/)', diskMeta, primary.disk_percent || 0)}
     `;
   } catch (err) {
     if ($('apps-health-list')) $('apps-health-list').innerHTML = `<div class="muted small">${esc(err.message)}</div>`;

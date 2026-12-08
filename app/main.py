@@ -352,9 +352,105 @@ def health_check():
     return payload
 
 
+def _parse_disk_info(disk_text: str) -> tuple[float, float, float, str]:
+    """Parse `df -h /` or Windows disk string into (used_gb, total_gb, pct, raw_summary)."""
+    if not disk_text:
+        return 0.0, 0.0, 0.0, ""
+    lines = [ln.strip() for ln in str(disk_text).splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        # Unix df -h / line: /dev/root 113G 42G 71G 38% /
+        parts = ln.split()
+        if len(parts) >= 5 and parts[4].endswith("%"):
+            try:
+                pct = float(parts[4].rstrip("%"))
+                def _to_gb(tok: str) -> float:
+                    t = tok.upper()
+                    if t.endswith("T"):
+                        return round(float(t[:-1]) * 1024, 1)
+                    if t.endswith("G"):
+                        return round(float(t[:-1]), 1)
+                    if t.endswith("M"):
+                        return round(float(t[:-1]) / 1024, 2)
+                    return round(float(re.sub(r"[^0-9.]", "", t) or 0), 1)
+                total_gb = _to_gb(parts[1])
+                used_gb = _to_gb(parts[2])
+                return used_gb, total_gb, pct, f"{used_gb} / {total_gb} GB ({pct:.0f}%)"
+            except Exception:
+                pass
+    return 0.0, 0.0, 0.0, lines[-1][:60] if lines else ""
+
+
 @app.get("/api/monitor/apps")
 async def monitor_apps(_: dict[str, Any] = Depends(get_current_user)):
-    return await check_apps_health()
+    """Returns real-time status & hardware resources of the actual active AI compute server(s) (Colab GPU / Local Worker)."""
+    _mark_stale_nodes_offline()
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()
+
+    servers: list[dict[str, Any]] = []
+    primary: Optional[dict[str, Any]] = None
+
+    for r in rows:
+        n = _format_node_public(dict(r))
+        nid = int(n["id"])
+        live_info: dict[str, Any] = {}
+        if n["ws_connected"]:
+            try:
+                live_info = await node_ws_registry.call(nid, "inspect_system", {}, timeout=4.5)
+            except Exception:
+                live_info = {}
+
+        vram_used = int(live_info.get("vram_used_mb") if live_info.get("vram_used_mb") is not None else n["vram_used_mb"])
+        vram_total = int(live_info.get("vram_total_mb") if live_info.get("vram_total_mb") is not None else n["vram_total_mb"])
+        vram_pct = round((vram_used / vram_total) * 100.0, 1) if vram_total > 0 else 0.0
+
+        ram_used = int(live_info.get("ram_used_mb") or 0)
+        ram_total = int(live_info.get("ram_total_mb") or 0)
+        ram_pct = round((ram_used / ram_total) * 100.0, 1) if ram_total > 0 else 0.0
+
+        disk_used_gb, disk_total_gb, disk_pct, disk_summary = _parse_disk_info(str(live_info.get("disk_info") or ""))
+
+        entry = {
+            "id": nid,
+            "node_name": n["node_name"],
+            "node_type": n["node_type"],
+            "google_account": n["google_account"],
+            "colab_notebook_url": n["colab_notebook_url"],
+            "runtime_tier": n["runtime_tier"],
+            "status": n["status"],
+            "ws_connected": n["ws_connected"],
+            "gpu_name": str(live_info.get("gpu_info") or n["gpu_name"] or "GPU").splitlines()[0][:80],
+            "vram_used_mb": vram_used,
+            "vram_total_mb": vram_total,
+            "vram_percent": vram_pct,
+            "cpu_cores": int(live_info.get("cpu_cores") or 0),
+            "ram_used_mb": ram_used,
+            "ram_total_mb": ram_total,
+            "ram_percent": ram_pct,
+            "disk_used_gb": disk_used_gb,
+            "disk_total_gb": disk_total_gb,
+            "disk_percent": disk_pct,
+            "disk_summary": disk_summary,
+            "hostname": str(live_info.get("hostname") or n["hostname"] or ""),
+            "os_user": str(live_info.get("os_user") or n["os_user"] or ""),
+            "os_info": str(live_info.get("os_info") or ""),
+            "uptime_seconds": int(live_info.get("uptime_seconds") or n["uptime_seconds"] or 0),
+            "latency_ms": n["latency_ms"],
+            "supported_models": n["supported_models"],
+            "ollama_ps": str(live_info.get("ollama_ps") or ""),
+        }
+        servers.append(entry)
+        if primary is None and (entry["status"] == "ONLINE" or entry["ws_connected"]):
+            primary = entry
+
+    if primary is None and servers:
+        primary = servers[0]
+
+    return {
+        "servers": servers,
+        "primary": primary,
+        "checked_at": now_str(),
+    }
 
 
 # ==================== Auth & Profile ====================

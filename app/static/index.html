@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -213,12 +213,12 @@
             </div>
           </div>
 
-          <!-- Built-in Server & App Monitor Bento Card -->
+          <!-- Active AI Compute Server Live Monitor Bento Card -->
           <div class="bento-card glass">
             <div class="card-head wrap-head">
               <div>
-                <h3>Server &amp; Apps Live Monitor</h3>
-                <p class="muted small" id="host-uptime-meta">กำลังตรวจสอบสถานะบริการและทรัพยากรเครื่อง...</p>
+                <h3>Active AI Compute Server</h3>
+                <p class="muted small" id="host-uptime-meta">กำลังดึงสถานะเครื่อง Colab / AI Worker ที่ใช้งานจริง...</p>
               </div>
               <button class="btn btn-ghost btn-pill btn-sm" onclick="loadAppMonitor()">ตรวจสอบทันที</button>
             </div>
@@ -547,6 +547,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>
