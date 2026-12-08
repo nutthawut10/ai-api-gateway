@@ -352,11 +352,16 @@ def health_check():
     return payload
 
 
-def _parse_disk_info(disk_text: str) -> tuple[float, float, float, str]:
-    """Parse `df -h /` or Windows disk string into (used_gb, total_gb, pct, raw_summary)."""
-    if not disk_text:
+def _parse_disk_info(disk_val: Any) -> tuple[float, float, float, str]:
+    """Parse dict or `df -h /` string into (used_gb, total_gb, pct, raw_summary)."""
+    if not disk_val:
         return 0.0, 0.0, 0.0, ""
-    lines = [ln.strip() for ln in str(disk_text).splitlines() if ln.strip()]
+    if isinstance(disk_val, dict):
+        u = round(float(disk_val.get("used_gb") or 0), 1)
+        t = round(float(disk_val.get("total_gb") or 0), 1)
+        p = round(float(disk_val.get("percent") or (round((u / t) * 100, 1) if t > 0 else 0)), 1)
+        return u, t, p, f"{u} / {t} GB ({p:.1f}%)"
+    lines = [ln.strip() for ln in str(disk_val).splitlines() if ln.strip()]
     for ln in reversed(lines):
         # Unix df -h / line: /dev/root 113G 42G 71G 38% /
         parts = ln.split()
@@ -408,7 +413,7 @@ async def monitor_apps(_: dict[str, Any] = Depends(get_current_user)):
         ram_total = int(live_info.get("ram_total_mb") or 0)
         ram_pct = round((ram_used / ram_total) * 100.0, 1) if ram_total > 0 else 0.0
 
-        disk_used_gb, disk_total_gb, disk_pct, disk_summary = _parse_disk_info(str(live_info.get("disk_info") or ""))
+        disk_used_gb, disk_total_gb, disk_pct, disk_summary = _parse_disk_info(live_info.get("disk_info"))
 
         entry = {
             "id": nid,
