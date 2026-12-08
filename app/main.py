@@ -2138,6 +2138,245 @@ async def v1_ocr_extract(request: Request, response: Response):
     return JSONResponse(status_code=502, content={"error": {"message": last_err}})
 
 
+# ==================== GPU Whisper Audio Transcriptions via Colab (/v1/audio/transcriptions) ====================
+_AUDIO_STAGE_DIR = Path("/tmp/ai_gw_audio_stage")
+_AUDIO_STAGE_TOKENS: dict[str, Path] = {}
+_WHISPER_ACTIVE_NODES: dict[str, int] = {}
+
+_COLAB_WHISPER_RUNNER_PY = r'''
+import json, os, subprocess, sys, tempfile, urllib.request
+
+def ensure_faster_whisper():
+    try:
+        import faster_whisper
+        return
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "faster-whisper"], check=True)
+
+def main():
+    stage_url = sys.argv[1]
+    ext = sys.argv[2] or ".mp3"
+    lang = (sys.argv[3] or "auto").strip().lower()
+    lang_arg = None if (not lang or lang == "auto") else lang[:8]
+
+    in_path = ""
+    wav_path = ""
+    try:
+        ensure_faster_whisper()
+        import ctranslate2
+        from faster_whisper import WhisperModel
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as f_in:
+            in_path = f_in.name
+        urllib.request.urlretrieve(stage_url, in_path)
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as f_wav:
+            wav_path = f_wav.name
+
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-i", in_path, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wav_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=480, check=False
+        )
+        if proc.returncode != 0 or not os.path.isfile(wav_path):
+            raise RuntimeError("ffmpeg failed: " + proc.stderr.decode("utf-8", errors="replace")[-300:])
+
+        has_cuda = False
+        try:
+            has_cuda = ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            has_cuda = False
+
+        model = None
+        device = "cpu"
+        model_name = "small"
+        if has_cuda:
+            for ctype in ("float16", "int8_float16", "int8"):
+                try:
+                    model = WhisperModel("small", device="cuda", compute_type=ctype)
+                    device = f"cuda/{ctype}"
+                    break
+                except Exception:
+                    model = None
+        if model is None:
+            model = WhisperModel("small", device="cpu", compute_type="int8")
+            device = "cpu/int8"
+
+        import wave, numpy as np
+        with wave.open(wav_path, "rb") as wf:
+            pcm = wf.readframes(wf.getnframes())
+        audio_np = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+        segs_iter, info = model.transcribe(audio_np, language=lang_arg, beam_size=1, vad_filter=True)
+
+        segments = []
+        lines = []
+        for s in segs_iter:
+            txt = (s.text or "").strip()
+            if not txt:
+                continue
+            total = max(0, int(s.start))
+            m, sec = divmod(total, 60)
+            ts = f"[{m:02d}:{sec:02d}]"
+            segments.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2), "timestamp": ts, "text": txt})
+            lines.append(f"{ts} {txt}")
+
+        out = {
+            "ok": True,
+            "transcript": "\n".join(lines).strip(),
+            "segments": segments,
+            "language": str(getattr(info, "language", "") or lang_arg or "unknown"),
+            "duration_sec": round(float(getattr(info, "duration", 0.0) or 0.0), 2),
+            "device": device,
+            "model": f"faster-whisper-{model_name}",
+        }
+        print("<<<WHISPER_JSON_START>>>")
+        print(json.dumps(out, ensure_ascii=False))
+        print("<<<WHISPER_JSON_END>>>")
+    finally:
+        for p in (in_path, wav_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+@app.get("/api/internal/whisper-runner.py")
+def get_internal_whisper_runner():
+    return Response(content=_COLAB_WHISPER_RUNNER_PY, media_type="text/plain; charset=utf-8")
+
+
+@app.get("/api/internal/audio-stage/{token}")
+def get_internal_audio_stage(token: str):
+    p = _AUDIO_STAGE_TOKENS.get(token)
+    if not p or not p.is_file():
+        raise HTTPException(status_code=404, detail="Staged audio not found or expired")
+    return FileResponse(str(p), media_type="application/octet-stream")
+
+
+@app.post("/v1/audio/transcriptions/{job_id}/cancel")
+async def v1_cancel_audio_transcription(job_id: str, request: Request):
+    resolve_gateway_caller(request, required_scope="llm")
+    safe_jid = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)[:64]
+    nid = _WHISPER_ACTIVE_NODES.pop(safe_jid, None)
+    killed = False
+    if nid and node_ws_registry.is_online(nid):
+        try:
+            await node_ws_registry.call(
+                nid,
+                "exec_cmd",
+                {"command": f"pkill -f 'whisper_job_{safe_jid}' || true"},
+                timeout=10.0,
+            )
+            killed = True
+        except Exception:
+            pass
+    return {"ok": True, "job_id": safe_jid, "killed_on_worker": killed}
+
+
+@app.post("/v1/audio/transcriptions")
+async def v1_audio_transcriptions(request: Request, response: Response):
+    response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
+    caller = resolve_gateway_caller(request, required_scope="llm")
+    ip = get_client_ip(request)
+
+    form = await request.form()
+    up = form.get("file")
+    if up is None or not hasattr(up, "read"):
+        raise HTTPException(status_code=400, detail="กรุณาแนบไฟล์เสียงในฟิลด์ 'file'")
+
+    filename = getattr(up, "filename", "audio.mp3") or "audio.mp3"
+    ext = re.sub(r"[^a-zA-Z0-9.]", "", Path(filename).suffix.lower())[:12] or ".mp3"
+    language = re.sub(r"[^a-zA-Z0-9_-]", "", str(form.get("language") or "auto").strip().lower())[:10] or "auto"
+    raw_jid = str(form.get("job_id") or uuid.uuid4().hex[:12])
+    safe_jid = re.sub(r"[^a-zA-Z0-9_-]", "", raw_jid)[:64]
+
+    # Pick best online WS worker (prefer Colab GPU node first!)
+    nodes = select_online_nodes(require_ocr=False)
+    ws_nodes = [n for n in nodes if node_ws_registry.is_online(int(n["id"]))]
+    ws_nodes.sort(key=lambda n: (0 if "colab" in (n.get("node_name") or "").lower() or "gpu" in (n.get("gpu_name") or "").lower() or "t4" in (n.get("gpu_name") or "").lower() else 1, int(n.get("priority") or 99)))
+    if not ws_nodes:
+        return JSONResponse(status_code=503, content={"error": {"message": "ไม่มี Colab GPU Worker ออนไลน์สำหรับถอดเสียง Whisper"}})
+
+    _AUDIO_STAGE_DIR.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex + uuid.uuid4().hex[:8]
+    staged_path = _AUDIO_STAGE_DIR / f"{token}{ext}"
+
+    total = 0
+    max_bytes = 150 * 1024 * 1024
+    try:
+        with open(staged_path, "wb") as f_out:
+            while True:
+                chunk = await up.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail="ขนาดไฟล์เสียงเกิน 150 MB")
+                f_out.write(chunk)
+        if total <= 0:
+            raise HTTPException(status_code=400, detail="ไฟล์เสียงว่างเปล่า")
+
+        _AUDIO_STAGE_TOKENS[token] = staged_path
+        stage_url = f"https://ai.nutthawut.dev/api/internal/audio-stage/{token}"
+        runner_url = "https://ai.nutthawut.dev/api/internal/whisper-runner.py"
+
+        node = ws_nodes[0]
+        nid = int(node["id"])
+        _WHISPER_ACTIVE_NODES[safe_jid] = nid
+        t0 = time.perf_counter()
+
+        cmd = (
+            f"curl -sS '{runner_url}' -o /tmp/whisper_job_{safe_jid}.py && "
+            f"python3 /tmp/whisper_job_{safe_jid}.py '{stage_url}' '{ext}' '{language}'; "
+            f"rm -f /tmp/whisper_job_{safe_jid}.py"
+        )
+        res = await node_ws_registry.call(nid, "exec_cmd", {"command": cmd}, timeout=540.0)
+        lat = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        stdout_text = str((res or {}).get("stdout") or "")
+        stderr_text = str((res or {}).get("stderr") or "")
+        m = re.search(r"<<<WHISPER_JSON_START>>>\s*(\{.*?\})\s*<<<WHISPER_JSON_END>>>", stdout_text, re.DOTALL)
+        if not m:
+            err_msg = (stderr_text or stdout_text)[-400:].strip() or "Whisper worker returned no output"
+            raise RuntimeError(err_msg)
+
+        parsed = json.loads(m.group(1))
+        parsed["worker_name"] = node.get("node_name") or f"node-{nid}"
+        parsed["gpu_name"] = node.get("gpu_name") or ""
+        parsed["latency_ms"] = lat
+
+        log_gateway_request(
+            api_key_id=caller["api_key_id"],
+            user_id=caller["user_id"],
+            node_id=nid,
+            endpoint="/v1/audio/transcriptions",
+            model_name=parsed.get("model") or "whisper",
+            status_code=200,
+            latency_ms=lat,
+            request_preview=f"audio={filename} ({total} bytes) lang={language}",
+            response_preview=f"dur={parsed.get('duration_sec')}s device={parsed.get('device')} len={len(parsed.get('transcript') or '')}",
+            client_ip=ip,
+        )
+        return JSONResponse(status_code=200, content=parsed, headers={"Access-Control-Allow-Origin": request.headers.get("origin") or "*"})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"error": {"message": f"Colab Whisper failed: {exc}"}})
+    finally:
+        _WHISPER_ACTIVE_NODES.pop(safe_jid, None)
+        _AUDIO_STAGE_TOKENS.pop(token, None)
+        if staged_path.exists():
+            try:
+                staged_path.unlink()
+            except OSError:
+                pass
+
+
 # ==================== Admin: Users, Settings & Alert Webhooks ====================
 @app.get("/api/admin/users")
 def admin_list_users(_: dict[str, Any] = Depends(require_admin)):
