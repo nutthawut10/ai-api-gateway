@@ -680,9 +680,10 @@ async function inspectLogDrawer(id) {
 async function loadNodesPage() {
   const wrap = $('nodes-page-grid');
   try {
-    const [res, tokRes] = await Promise.all([
+    const [res, tokRes, policyRes] = await Promise.all([
       api('/api/nodes'),
       api('/api/tokens/monitor').catch(() => null),
+      api('/api/nodes/fleet-policy').catch(() => null),
     ]);
     state.nodes = res.nodes || [];
     const tokenUsageMap = {};
@@ -690,6 +691,32 @@ async function loadNodesPage() {
       [...(tokRes.local?.nodes || []), ...(tokRes.colab?.nodes || [])].forEach(x => { tokenUsageMap[x.id] = x.used_today || 0; });
     }
     const isAdmin = state.user?.role === 'admin';
+
+    const fb = $('nodes-failover-bar');
+    if (fb && policyRes) {
+      const chainHtml = (policyRes.routing_chain || []).map((c, idx) => {
+        const dot = c.status === 'ONLINE' ? 'badge-success' : c.status === 'MAINTENANCE' ? 'badge-warn' : 'badge-danger';
+        return `${idx > 0 ? '<span class="muted">→</span>' : ''}<span class="badge ${dot} mono">${esc(c.node_name)}</span>`;
+      }).join(' ') || '<span class="muted small">ยังไม่มีเส้นทาง</span>';
+      fb.innerHTML = `
+        <div class="route-chain">
+          <span class="muted small" style="font-weight:600;">Auto-Route:</span>
+          ${chainHtml}
+        </div>
+        <div class="row-gap">
+          <label class="ios-switch-wrap">
+            <input type="checkbox" class="ios-switch-input" id="fp-autofailover" ${policyRes.auto_failover_enabled ? 'checked' : ''} ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" />
+            <span class="ios-switch"></span>
+            <span class="ios-switch-label">Auto เปลี่ยนเครื่อง</span>
+          </label>
+          <select id="fp-rotate-min" class="input-sm" style="min-width:130px;" ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" title="สลับเครื่องอัตโนมัติเมื่อเวลา Colab เหลือน้อยกว่า">
+            <option value="30" ${policyRes.auto_rotate_minutes == 30 ? 'selected' : ''}>สลับก่อนตัด 30น.</option>
+            <option value="60" ${policyRes.auto_rotate_minutes == 60 ? 'selected' : ''}>สลับก่อนตัด 60น.</option>
+            <option value="120" ${policyRes.auto_rotate_minutes == 120 ? 'selected' : ''}>สลับก่อนตัด 120น.</option>
+          </select>
+        </div>
+      `;
+    }
     if (!state.nodes.length) {
       wrap.innerHTML = '<div class="bento-card glass muted small" style="grid-column:1/-1;">ยังไม่มี Node — กด "+ เพิ่ม Colab Node" เพื่อสร้าง Secret และเชื่อมต่อเครื่อง Local หรือ Google Colab</div>';
       return;
@@ -778,9 +805,11 @@ async function loadNodesPage() {
             <div class="fleet-node-footer">
               <div class="row-gap">
                 ${isPaused || n.status !== 'ONLINE'
-                  ? `<button class="btn btn-primary btn-pill btn-xs" onclick="powerNode(${n.id}, 'start')">▶ สั่งรัน (Start)</button>`
-                  : `<button class="btn btn-danger-ghost btn-pill btn-xs" onclick="powerNode(${n.id}, 'stop')">⏸ หยุดรับงาน (Stop)</button>`}
-                ${!isLocal ? `<a href="${esc(buildColabAuthUrl(n))}" target="_blank" rel="noopener" class="btn btn-primary btn-pill btn-xs">เปิด Google Colab ↗</a>` : ''}
+                  ? `<button class="btn btn-primary btn-pill btn-xs" onclick="powerNode(${n.id}, 'start')">▶ สั่งรัน</button>`
+                  : `<button class="btn btn-danger-ghost btn-pill btn-xs" onclick="powerNode(${n.id}, 'stop')">⏸ หยุด</button>`}
+                ${!isLocal && n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openRestartNodeModal(${n.id}, '${esc(n.node_name)}')">↻ รีสตาร์ทเครื่อง</button>` : ''}
+                ${!isPrimary && n.status === 'ONLINE' ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="promoteNode(${n.id})">↑ ตั้งเป็นหลัก</button>` : ''}
+                ${!isLocal ? `<a href="${esc(buildColabAuthUrl(n))}" target="_blank" rel="noopener" class="btn btn-primary btn-pill btn-xs">เปิด Colab ↗</a>` : ''}
                 ${n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">โมเดล &amp; Presets</button>` : ''}
                 <button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeInspectorModal(${n.id})">เข้าดูเครื่อง</button>
               </div>
@@ -1045,6 +1074,58 @@ async function submitEditNode(e, nodeId) {
 
 function downloadWorkerScript(id) {
   window.open(`/api/nodes/${id}/worker-script`, '_blank');
+}
+
+async function saveFleetPolicy() {
+  try {
+    await api('/api/nodes/fleet-policy', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        auto_failover_enabled: $('fp-autofailover')?.checked,
+        auto_rotate_minutes: Number($('fp-rotate-min')?.value || 60),
+      }),
+    });
+    toast('บันทึกนโยบาย Auto เปลี่ยนเครื่องแล้ว', 'success');
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function promoteNode(nodeId) {
+  try {
+    const res = await api(`/api/nodes/${nodeId}/promote`, { method: 'POST' });
+    toast(res.message, 'success');
+    loadNodesPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+function openRestartNodeModal(nodeId, nodeName) {
+  const n = state.nodes.find(x => x.id === nodeId);
+  const colabUrl = n ? buildColabAuthUrl(n) : 'https://colab.research.google.com/';
+  openModal(`รีสตาร์ทเครื่อง — ${nodeName}`, `
+    <div class="form-stack">
+      <div class="bento-card" style="padding:0.9rem;border:1px solid var(--border);background:var(--surface-2);">
+        <div style="font-weight:600;margin-bottom:0.25rem;">1. Soft Restart Ollama (ล้าง VRAM / คงเครื่องเดิม)</div>
+        <p class="muted small" style="margin:0 0 0.65rem;">รีสตาร์ทเฉพาะ Ollama Server ภายใน Colab เพื่อล้าง VRAM ค้างโดยไม่หลุด WebSocket</p>
+        <button class="btn btn-ghost btn-pill btn-sm" onclick="closeModal();powerNode(${nodeId}, 'restart_ollama')">↻ รีสตาร์ท Ollama</button>
+      </div>
+      <div class="bento-card" style="padding:0.9rem;border:1px solid rgba(255,69,58,0.3);background:rgba(255,69,58,0.06);">
+        <div style="font-weight:600;margin-bottom:0.25rem;color:var(--ios-red);">2. Hard Reset Runtime (ตัดเครื่องเก่า -> ดึงเครื่อง Colab ใหม่)</div>
+        <p class="muted small" style="margin:0 0 0.65rem;">ตัดการเชื่อมต่อ Runtime ปัจจุบันเพื่อให้ Google Colab จองเครื่อง VM ใหม่ (ทราฟฟิกจะสลับไปเครื่องสำรองอัตโนมัติทันที ไม่มี Downtime)</p>
+        <div class="row-gap">
+          <button class="btn btn-danger-ghost btn-pill btn-sm" onclick="confirmHardRestart(${nodeId}, '${esc(colabUrl)}')">⚡ รีเซ็ตดึงเครื่องใหม่</button>
+        </div>
+      </div>
+    </div>
+  `);
+}
+
+async function confirmHardRestart(nodeId, colabUrl) {
+  closeModal();
+  try {
+    const res = await api(`/api/nodes/${nodeId}/power`, { method: 'POST', body: JSON.stringify({ action: 'restart_runtime' }) });
+    toast(res.message, 'info');
+    loadNodesPage();
+    if (colabUrl) window.open(colabUrl, '_blank', 'noopener');
+  } catch (err) { toast(err.message, 'error'); }
 }
 
 async function powerNode(nodeId, action) {

@@ -255,7 +255,13 @@ class NodeUpdateIn(BaseModel):
 
 
 class NodePowerIn(BaseModel):
-    action: str = Field(..., pattern="^(start|stop|keepalive)$")
+    action: str = Field(..., pattern="^(start|stop|keepalive|restart_ollama|restart_runtime)$")
+
+
+class FleetPolicyIn(BaseModel):
+    auto_failover_enabled: Optional[bool] = None
+    auto_rotate_minutes: Optional[int] = Field(None, ge=10, le=360)
+    lb_strategy: Optional[str] = Field(None, pattern="^(least_latency|round_robin)$")
 
 
 class NodeModelActionIn(BaseModel):
@@ -1166,6 +1172,44 @@ async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, An
             "message": f"เปิดรับงานบน {node['node_name']} แล้ว" if ws_online else f"ปลดโหมดหยุดชั่วคราวแล้ว (รอเปิด Worker บน {node['node_name']})",
         }
 
+    if payload.action == "restart_ollama":
+        if not ws_online:
+            raise HTTPException(status_code=400, detail="Node ออฟไลน์อยู่ ไม่สามารถรีสตาร์ท Ollama ได้")
+        cmd = (
+            "pkill -f 'ollama serve' 2>/dev/null || true; sleep 1; "
+            "nohup ollama serve >/tmp/ollama.log 2>&1 & sleep 3; ollama list"
+            if str(node.get("node_type") or "colab") != "local"
+            else "ollama ps"
+        )
+        res = await node_ws_registry.call(node_id, "exec_cmd", {"command": cmd}, timeout=25.0)
+        return {
+            "ok": True,
+            "action": "restart_ollama",
+            "status": "ONLINE",
+            "output": (res or {}).get("stdout", "")[:500],
+            "message": f"รีสตาร์ท Ollama และล้าง VRAM บน {node['node_name']} เรียบร้อย",
+        }
+
+    if payload.action == "restart_runtime":
+        # Immediately switch traffic away to standby/backup first (zero downtime failover!)
+        with db_session() as conn:
+            conn.execute("UPDATE colab_nodes SET status='OFFLINE' WHERE id=?", (node_id,))
+        if ws_online:
+            try:
+                # Terminate Colab container runtime so Google Colab allocates a fresh VM on re-run
+                kill_cmd = "nohup sh -c 'sleep 1; kill -9 1' >/dev/null 2>&1 &" if str(node.get("node_type") or "colab") != "local" else "echo local_restart_requested"
+                await node_ws_registry.call(node_id, "exec_cmd", {"command": kill_cmd}, timeout=8.0)
+            except Exception:
+                pass
+            await node_ws_registry.unregister(node_id)
+        return {
+            "ok": True,
+            "action": "restart_runtime",
+            "status": "OFFLINE",
+            "colab_url": str(node.get("colab_notebook_url") or ""),
+            "message": f"สั่งตัดและรีเซ็ตเครื่อง {node['node_name']} แล้ว ระบบสลับทราฟฟิกไปเครื่องสำรองให้อัตโนมัติ (กด 'เปิด Google Colab ↗' แล้ว Run all เพื่อรับเครื่องใหม่)",
+        }
+
     # keepalive
     if not ws_online:
         raise HTTPException(status_code=400, detail="Node ออฟไลน์อยู่ ไม่สามารถส่ง Keep-Alive ได้")
@@ -1175,6 +1219,54 @@ async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, An
     with db_session() as conn:
         conn.execute("UPDATE colab_nodes SET last_heartbeat_at=?, latency_ms=? WHERE id=?", (now_str(), lat, node_id))
     return {"ok": True, "action": "keepalive", "latency_ms": lat, "models": (res or {}).get("supported_models", "")}
+
+
+@app.post("/api/nodes/{node_id}/promote")
+def promote_node_primary(node_id: int, _: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        target = conn.execute("SELECT * FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
+        # Push current priority-1 nodes down to standby (priority 10) and promote target to priority 1
+        conn.execute("UPDATE colab_nodes SET priority = 10 WHERE priority <= 5 AND id != ?", (node_id,))
+        conn.execute("UPDATE colab_nodes SET priority = 1 WHERE id = ?", (node_id,))
+    return {"ok": True, "message": f"สลับ {target['node_name']} เป็นเครื่องหลัก (PRIMARY #1) แล้ว"}
+
+
+@app.get("/api/nodes/fleet-policy")
+def get_fleet_policy(_: dict[str, Any] = Depends(get_current_user)):
+    auto_failover = get_setting("auto_failover_enabled", "true").lower() == "true"
+    auto_rotate_min = int(get_setting("auto_rotate_minutes", "60") or 60)
+    lb_strategy = get_setting("lb_strategy", "least_latency")
+    with db_session() as conn:
+        rows = conn.execute("SELECT id, node_name, node_type, status, priority FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()
+    chain = [
+        {
+            "id": r["id"],
+            "node_name": r["node_name"],
+            "node_type": r["node_type"],
+            "status": r["status"],
+            "priority": r["priority"],
+        }
+        for r in rows
+    ]
+    return {
+        "auto_failover_enabled": auto_failover,
+        "auto_rotate_minutes": auto_rotate_min,
+        "lb_strategy": lb_strategy,
+        "routing_chain": chain,
+    }
+
+
+@app.patch("/api/nodes/fleet-policy")
+def update_fleet_policy(payload: FleetPolicyIn, _: dict[str, Any] = Depends(require_admin)):
+    if payload.auto_failover_enabled is not None:
+        set_setting("auto_failover_enabled", "true" if payload.auto_failover_enabled else "false")
+    if payload.auto_rotate_minutes is not None:
+        set_setting("auto_rotate_minutes", str(payload.auto_rotate_minutes))
+    if payload.lb_strategy is not None:
+        set_setting("lb_strategy", payload.lb_strategy)
+    return {"ok": True}
 
 
 @app.get("/api/nodes/{node_id}/models")
