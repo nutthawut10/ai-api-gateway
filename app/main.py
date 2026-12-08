@@ -254,6 +254,10 @@ class NodeUpdateIn(BaseModel):
     supported_models: Optional[str] = Field(None, max_length=500)
 
 
+class NodePowerIn(BaseModel):
+    action: str = Field(..., pattern="^(start|stop|keepalive)$")
+
+
 class NodeModelActionIn(BaseModel):
     model: str = Field(..., min_length=1, max_length=120)
 
@@ -582,13 +586,45 @@ def _format_node_public(r: dict[str, Any]) -> dict[str, Any]:
     v_used = int(r.get("vram_used_mb") or 0)
     v_total = int(r.get("vram_total_mb") or 0)
     v_pct = round((v_used / v_total) * 100.0, 1) if v_total > 0 else 0.0
+    ntype = str(r.get("node_type") or "colab").lower()
+    tier = str(r.get("runtime_tier") or ("Local PC" if ntype == "local" else "Free T4"))
+    prio = int(r.get("priority") or 10)
+    uptime_s = int(r.get("uptime_seconds") or 0)
+    status_val = r.get("status") or "OFFLINE"
+    ws_conn = node_ws_registry.is_online(int(r["id"]))
+
+    # Colab session cutoff prediction (Free ~12h, Pro/Pro+ ~24h)
+    max_session_min: Optional[int] = None
+    remaining_min: Optional[int] = None
+    session_pct = 0.0
+    cutoff_risk = "safe"
+    estimated_cutoff_at = ""
+    if ntype == "colab":
+        tier_l = tier.lower()
+        max_session_min = 1440 if ("pro" in tier_l or "a100" in tier_l or "l4" in tier_l) else 720
+        elapsed_min = max(0, uptime_s // 60)
+        if status_val == "ONLINE" or ws_conn:
+            remaining_min = max(0, max_session_min - elapsed_min)
+            session_pct = round(min(100.0, (elapsed_min / max_session_min) * 100.0), 1)
+            cutoff_dt = now_dt() + timedelta(minutes=remaining_min)
+            estimated_cutoff_at = cutoff_dt.strftime("%H:%M (+07)")
+            if remaining_min <= 45:
+                cutoff_risk = "critical"
+            elif remaining_min <= 120:
+                cutoff_risk = "warning"
+            else:
+                cutoff_risk = "safe"
+        else:
+            cutoff_risk = "offline"
+
     return {
         "id": r["id"],
         "node_name": r["node_name"],
-        "node_type": str(r.get("node_type") or "colab"),
+        "node_type": ntype,
+        "role_tier": "PRIMARY" if prio <= 10 else "BACKUP",
         "google_account": str(r.get("google_account") or ""),
         "colab_notebook_url": str(r.get("colab_notebook_url") or ""),
-        "runtime_tier": str(r.get("runtime_tier") or "Free T4"),
+        "runtime_tier": tier,
         "daily_token_limit": int(r.get("daily_token_limit") or 500000),
         "os_user": str(r.get("os_user") or ""),
         "hostname": str(r.get("hostname") or ""),
@@ -598,11 +634,16 @@ def _format_node_public(r: dict[str, Any]) -> dict[str, Any]:
         "vram_total_mb": v_total,
         "vram_percent": v_pct,
         "supported_models": r.get("supported_models") or "",
-        "status": r.get("status") or "OFFLINE",
-        "ws_connected": node_ws_registry.is_online(int(r["id"])),
-        "priority": int(r.get("priority") or 10),
+        "status": status_val,
+        "ws_connected": ws_conn,
+        "priority": prio,
         "latency_ms": round(float(r.get("latency_ms") or 0), 1),
-        "uptime_seconds": int(r.get("uptime_seconds") or 0),
+        "uptime_seconds": uptime_s,
+        "max_session_minutes": max_session_min,
+        "remaining_minutes": remaining_min,
+        "session_percent": session_pct,
+        "cutoff_risk": cutoff_risk,
+        "estimated_cutoff_at": estimated_cutoff_at,
         "last_heartbeat_at": r.get("last_heartbeat_at"),
         "created_at": r.get("created_at"),
     }
@@ -1088,6 +1129,52 @@ async def ping_node(node_id: int, _: dict[str, Any] = Depends(require_admin)):
         return {"ok": ok, "ws_online": False, "http_status": resp.status_code, "latency_ms": latency}
     except Exception as e:
         return {"ok": False, "ws_online": False, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1), "error": str(e)}
+
+
+@app.post("/api/nodes/{node_id}/power")
+async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
+    node = dict(row)
+    ws_online = node_ws_registry.is_online(node_id)
+
+    if payload.action == "stop":
+        with db_session() as conn:
+            conn.execute("UPDATE colab_nodes SET status='MAINTENANCE' WHERE id=?", (node_id,))
+        return {"ok": True, "action": "stop", "status": "MAINTENANCE", "message": f"หยุดรับงานบน {node['node_name']} แล้ว (ระบบจะสลับไปใช้ Backup อัตโนมัติ)"}
+
+    if payload.action == "start":
+        new_status = "ONLINE" if ws_online else "OFFLINE"
+        with db_session() as conn:
+            conn.execute("UPDATE colab_nodes SET status=? WHERE id=?", (new_status, node_id))
+        warmed = False
+        if ws_online:
+            first_model = next((m.strip() for m in str(node.get("supported_models") or "").split(",") if m.strip()), "")
+            if first_model:
+                try:
+                    await node_ws_registry.call(node_id, "warmup_model", {"model": first_model}, timeout=25.0)
+                    warmed = True
+                except Exception:
+                    pass
+        return {
+            "ok": True,
+            "action": "start",
+            "status": new_status,
+            "warmed": warmed,
+            "message": f"เปิดรับงานบน {node['node_name']} แล้ว" if ws_online else f"ปลดโหมดหยุดชั่วคราวแล้ว (รอเปิด Worker บน {node['node_name']})",
+        }
+
+    # keepalive
+    if not ws_online:
+        raise HTTPException(status_code=400, detail="Node ออฟไลน์อยู่ ไม่สามารถส่ง Keep-Alive ได้")
+    t0 = time.perf_counter()
+    res = await node_ws_registry.call(node_id, "ping", {}, timeout=15.0)
+    lat = round((time.perf_counter() - t0) * 1000.0, 1)
+    with db_session() as conn:
+        conn.execute("UPDATE colab_nodes SET last_heartbeat_at=?, latency_ms=? WHERE id=?", (now_str(), lat, node_id))
+    return {"ok": True, "action": "keepalive", "latency_ms": lat, "models": (res or {}).get("supported_models", "")}
 
 
 @app.get("/api/nodes/{node_id}/models")

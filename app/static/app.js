@@ -483,7 +483,7 @@ async function loadAppMonitor() {
 
     $('apps-health-list').innerHTML = servers.map(s => {
       const ok = s.status === 'ONLINE' || s.ws_connected;
-      const colabUrl = buildColabOpenUrl(s);
+      const colabUrl = buildColabAuthUrl(s);
       return `
         <div class="app-health-item" style="grid-column: 1 / -1;">
           <div style="min-width:0;">
@@ -497,7 +497,7 @@ async function loadAppMonitor() {
           </div>
           <div class="row-gap">
             ${s.node_type === 'colab' ? `<a href="${esc(colabUrl)}" target="_blank" rel="noopener" class="btn btn-ghost btn-pill btn-xs">เปิด Colab ↗</a>` : ''}
-            ${ok && state.user?.role === 'admin' ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeInspector(${s.id})">เข้าดูเครื่อง</button>` : ''}
+            ${ok && state.user?.role === 'admin' ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeInspectorModal(${s.id})">เข้าดูเครื่อง</button>` : ''}
             <span class="badge ${ok ? 'badge-success' : 'badge-danger'}">${ok ? 'ONLINE' : esc(s.status)}</span>
           </div>
         </div>
@@ -694,6 +694,25 @@ async function loadNodesPage() {
       wrap.innerHTML = '<div class="bento-card glass muted small" style="grid-column:1/-1;">ยังไม่มี Node — กด "+ เพิ่ม Colab Node" เพื่อสร้าง Secret และเชื่อมต่อเครื่อง Local หรือ Google Colab</div>';
       return;
     }
+    const fleetEl = $('nodes-fleet-summary');
+    if (fleetEl) {
+      const colabNodes = state.nodes.filter(x => x.node_type !== 'local');
+      const localNodes = state.nodes.filter(x => x.node_type === 'local');
+      const onlineColab = colabNodes.filter(x => x.status === 'ONLINE').length;
+      const onlineLocal = localNodes.filter(x => x.status === 'ONLINE').length;
+      const totalVramGb = (state.nodes.reduce((a, x) => a + (x.status === 'ONLINE' ? Number(x.vram_total_mb || 0) : 0), 0) / 1024).toFixed(1);
+      const modelSet = new Set();
+      state.nodes.forEach(x => (x.supported_models || '').split(',').map(s => s.trim()).filter(Boolean).forEach(m => modelSet.add(m)));
+      const risky = colabNodes.filter(x => x.cutoff_risk === 'warning' || x.cutoff_risk === 'critical').length;
+      fleetEl.innerHTML = `
+        <div class="bento-card glass kpi-card"><div class="kpi-label">Colab GPU (Primary)</div><div class="kpi-val tabular">${onlineColab} / ${colabNodes.length}</div><div class="kpi-sub">Active Workers</div></div>
+        <div class="bento-card glass kpi-card"><div class="kpi-label">Local LLM (Backup)</div><div class="kpi-val tabular">${onlineLocal} / ${localNodes.length}</div><div class="kpi-sub">Auto Failover</div></div>
+        <div class="bento-card glass kpi-card"><div class="kpi-label">Online VRAM / RAM</div><div class="kpi-val tabular">${totalVramGb} GB</div><div class="kpi-sub">Active Pool</div></div>
+        <div class="bento-card glass kpi-card"><div class="kpi-label">Loaded Models</div><div class="kpi-val tabular">${modelSet.size}</div><div class="kpi-sub">Ready to Serve</div></div>
+        <div class="bento-card glass kpi-card"><div class="kpi-label">Colab Session Alert</div><div class="kpi-val tabular" style="color:${risky ? 'var(--ios-orange)' : 'var(--ios-green)'}">${risky ? risky + ' ใกล้ตัด' : 'ปกติ'}</div><div class="kpi-sub">Cutoff Predictor</div></div>
+      `;
+    }
+
     wrap.innerHTML = state.nodes.map(n => {
       const vramUsed = Number(n.vram_used_mb || 0);
       const vramTotal = Math.max(1, Number(n.vram_total_mb || 15360));
@@ -702,45 +721,73 @@ async function loadNodesPage() {
       const tokLimit = Math.max(1, Number(n.daily_token_limit || 500000));
       const tokPct = Math.min(100, (tokUsed / tokLimit) * 100).toFixed(1);
       const stCls = n.status === 'ONLINE' ? 'badge-success' : n.status === 'MAINTENANCE' ? 'badge-warn' : 'badge-danger';
-      const isMaint = n.status === 'MAINTENANCE';
+      const isPaused = n.status === 'MAINTENANCE';
       const isLocal = n.node_type === 'local';
+      const isPrimary = (n.role_tier || (n.priority <= 10 ? 'PRIMARY' : 'BACKUP')) === 'PRIMARY';
+
+      let sessionHtml = '';
+      if (!isLocal) {
+        if (n.remaining_minutes != null && (n.status === 'ONLINE' || n.ws_connected)) {
+          const rh = Math.floor(n.remaining_minutes / 60);
+          const rm = n.remaining_minutes % 60;
+          const riskBadge = n.cutoff_risk === 'critical' ? 'ใกล้ตัด!' : n.cutoff_risk === 'warning' ? 'เตือน' : 'ปลอดภัย';
+          sessionHtml = renderProgressRow(
+            `Colab Cutoff (${riskBadge})`,
+            `เหลือ ~${rh}ชม. ${rm}น. • ตัด ~${n.estimated_cutoff_at || '-'}`,
+            n.session_percent || 0
+          );
+        } else {
+          sessionHtml = `<div class="muted small">Colab Session: ยังไม่ได้เชื่อมต่อ (กด "เปิด Google Colab ↗" แล้ว Run all)</div>`;
+        }
+      }
+
+      const modelChips = (n.supported_models || '').split(',').map(s => s.trim()).filter(Boolean)
+        .map(m => `<span class="badge badge-muted mono">${esc(m)}</span>`).join(' ') || '<span class="muted small">ยังไม่มีโมเดล</span>';
+
       return `
-        <div class="bento-card glass node-card">
-          <div class="node-head">
-            <div>
+        <div class="bento-card glass fleet-node-card">
+          <div class="fleet-node-top">
+            <div class="row-gap">
               <div class="node-title">${esc(n.node_name)}</div>
-              <div class="row-gap" style="margin-top:0.2rem;">
-                <span class="badge ${isLocal ? 'badge-info' : 'badge-warn'}">${isLocal ? 'Local PC' : 'Colab GPU'}</span>
-                <span class="badge badge-muted">${esc(n.runtime_tier || (isLocal ? 'Local PC' : 'Free T4'))}</span>
-              </div>
+              <span class="badge ${isPrimary ? 'badge-info' : 'badge-muted'}">${isPrimary ? 'PRIMARY' : 'BACKUP'}</span>
+              <span class="badge ${isLocal ? 'badge-info' : 'badge-warn'}">${isLocal ? 'Local PC' : 'Colab GPU'}</span>
+              <span class="badge badge-muted">${esc(n.runtime_tier || (isLocal ? 'Local PC' : 'Free T4'))}</span>
             </div>
             <div class="row-gap">
               ${n.ws_connected ? '<span class="badge badge-success">WS Live</span>' : ''}
-              <span class="badge ${stCls}">${esc(n.status)}</span>
+              <span class="badge ${stCls}">${isPaused ? 'PAUSED' : esc(n.status)}</span>
             </div>
           </div>
-          <div class="muted small">${esc(n.gpu_name || 'Waiting for hardware telemetry...')}</div>
-          ${n.google_account ? `<div class="small">Google Account: <strong class="mono">${esc(n.google_account)}</strong></div>` : ''}
-          ${(n.os_user || n.hostname) ? `<div class="muted small mono">Host: ${esc(n.os_user || 'user')}@${esc(n.hostname || '-')}</div>` : ''}
-          ${renderProgressRow('VRAM / RAM', `${vramUsed} / ${n.vram_total_mb || 0} MB (${vramPct}%)`, vramPct)}
-          ${renderProgressRow('Daily Token Limit', `${tokUsed.toLocaleString()} / ${tokLimit.toLocaleString()} (${tokPct}%)`, tokPct)}
-          <div class="muted small">Models: <span class="mono">${esc(n.supported_models || '-')}</span></div>
-          <div class="muted small tabular">Heartbeat: ${esc(n.last_heartbeat_at || '-')} • Latency: ${n.latency_ms || 0}ms</div>
+
+          <div class="fleet-node-body">
+            <div class="fleet-meta-grid">
+              <div class="small"><strong>${esc(n.gpu_name || 'Waiting for hardware telemetry...')}</strong></div>
+              ${n.google_account ? `<div class="small muted">Google Account: <strong class="mono" style="color:var(--text);">${esc(n.google_account)}</strong></div>` : ''}
+              ${(n.os_user || n.hostname) ? `<div class="muted small mono">Host: ${esc(n.os_user || 'user')}@${esc(n.hostname || '-')} • Priority #${n.priority}</div>` : ''}
+              <div class="row-gap" style="margin-top:0.2rem;">${modelChips}</div>
+              <div class="muted small tabular">Heartbeat: ${esc(n.last_heartbeat_at || '-')} • Latency: ${n.latency_ms || 0}ms • Up ${formatUptime(n.uptime_seconds)}</div>
+            </div>
+            <div class="fleet-bars-grid">
+              ${renderProgressRow(isLocal ? 'System RAM' : 'GPU VRAM', `${vramUsed.toLocaleString()} / ${Number(n.vram_total_mb || 0).toLocaleString()} MB (${vramPct}%)`, vramPct)}
+              ${renderProgressRow('Daily Token Limit', `${tokUsed.toLocaleString()} / ${tokLimit.toLocaleString()} (${tokPct}%)`, tokPct)}
+              ${sessionHtml}
+            </div>
+          </div>
+
           ${isAdmin ? `
-            <div class="node-actions">
-              <label class="ios-switch-wrap">
-                <input type="checkbox" class="ios-switch-input" ${isMaint ? 'checked' : ''} onchange="toggleNodeMaintenance(${n.id}, this.checked)" />
-                <span class="ios-switch"></span>
-                <span class="ios-switch-label">Maint.</span>
-              </label>
+            <div class="fleet-node-footer">
               <div class="row-gap">
+                ${isPaused || n.status !== 'ONLINE'
+                  ? `<button class="btn btn-primary btn-pill btn-xs" onclick="powerNode(${n.id}, 'start')">▶ สั่งรัน (Start)</button>`
+                  : `<button class="btn btn-danger-ghost btn-pill btn-xs" onclick="powerNode(${n.id}, 'stop')">⏸ หยุดรับงาน (Stop)</button>`}
                 ${!isLocal ? `<a href="${esc(buildColabAuthUrl(n))}" target="_blank" rel="noopener" class="btn btn-primary btn-pill btn-xs">เปิด Google Colab ↗</a>` : ''}
-                <button class="btn ${isLocal ? 'btn-primary' : 'btn-ghost'} btn-pill btn-xs" onclick="openNodeInspectorModal(${n.id})">เข้าดูเครื่อง</button>
-                ${n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">โมเดล</button>` : ''}
-                <button class="btn btn-ghost btn-pill btn-xs" onclick="downloadColabNotebook(${n.id})">.ipynb</button>
-                <button class="btn btn-ghost btn-pill btn-xs" onclick="downloadWorkerScript(${n.id})">Worker</button>
+                ${n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">โมเดล &amp; Presets</button>` : ''}
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeInspectorModal(${n.id})">เข้าดูเครื่อง</button>
+              </div>
+              <div class="row-gap">
+                ${!isLocal && n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="powerNode(${n.id}, 'keepalive')">Keep-Alive</button>` : ''}
+                ${!isLocal ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="downloadColabNotebook(${n.id})">.ipynb</button>` : `<button class="btn btn-ghost btn-pill btn-xs" onclick="downloadWorkerScript(${n.id})">Worker</button>`}
                 <button class="btn btn-ghost btn-pill btn-xs" onclick="openEditNodeModal(${n.id})">แก้ไข</button>
-                <button class="btn btn-ghost btn-pill btn-xs" onclick="pingNode(${n.id})">Ping</button>
                 <button class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteNode(${n.id})">ลบ</button>
               </div>
             </div>
@@ -1000,24 +1047,42 @@ function downloadWorkerScript(id) {
   window.open(`/api/nodes/${id}/worker-script`, '_blank');
 }
 
+async function powerNode(nodeId, action) {
+  try {
+    const res = await api(`/api/nodes/${nodeId}/power`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+    toast(res.message || `Keep-Alive OK (${res.latency_ms || 0}ms)`, 'success');
+    loadNodesPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
 async function openNodeModelsModal(nodeId, nodeName) {
-  openModal(`จัดการโมเดล Ollama — ${nodeName}`, `
+  const presetGroups = [
+    { title: 'General / Thai (Colab T4 15GB)', models: ['qwen2.5:14b', 'qwen2.5:7b', 'gemma3:12b', 'llama3.1:8b'] },
+    { title: 'Vision & OCR (อ่านรูป/เอกสาร)', models: ['qwen2.5vl:7b', 'llama3.2-vision:11b', 'minicpm-v:8b'] },
+    { title: 'Coding & Reasoning', models: ['qwen2.5-coder:14b', 'qwen2.5-coder:7b', 'deepseek-r1:14b', 'deepseek-r1:8b'] },
+    { title: 'Fast Local Backup (CPU)', models: ['qwen2.5:1.5b', 'qwen2.5-coder:1.5b', 'gemma3:1b'] },
+  ];
+  openModal(`จัดการโมเดล & Presets — ${nodeName}`, `
     <div class="form-stack">
       <form onsubmit="pullNodeModel(event, ${nodeId})" class="form-stack">
         <div class="field">
-          <label>Pull / ดาวน์โหลดโมเดลใหม่ลงเครื่อง Local</label>
+          <label>Pull / ดาวน์โหลดโมเดลใหม่ลงเครื่องนี้ (รองรับโมเดลใหญ่ / Vision / OCR / Coding)</label>
           <div class="row-gap" style="flex-wrap:nowrap;">
-            <input type="text" id="pull-model-input" class="mono" placeholder="เช่น qwen2.5:1.5b" required />
+            <input type="text" id="pull-model-input" class="mono" placeholder="เลือกด้านล่าง หรือพิมพ์ชื่อโมเดล Ollama..." required />
             <button type="submit" class="btn btn-primary btn-pill btn-sm" id="pull-model-btn">Pull Model</button>
           </div>
         </div>
-        <div class="chip-row">
-          ${['qwen2.5:1.5b', 'qwen2.5:3b', 'llama3.2:1b', 'gemma3:1b', 'deepseek-r1:1.5b'].map(m =>
-            `<button type="button" class="model-chip" onclick="$('pull-model-input').value='${m}'">${m}</button>`
-          ).join('')}
-        </div>
+        ${presetGroups.map(g => `
+          <div class="preset-cat-title">${esc(g.title)}</div>
+          <div class="chip-row">
+            ${g.models.map(m => `<button type="button" class="model-chip" onclick="$('pull-model-input').value='${m}'">${m}</button>`).join('')}
+          </div>
+        `).join('')}
       </form>
-      <div class="row-gap" style="justify-content:space-between;">
+      <div class="row-gap" style="justify-content:space-between;margin-top:0.25rem;">
         <span class="small muted">โมเดลที่ติดตั้งแล้วบน Node</span>
         <button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="refreshNodeModels(${nodeId})">รีเฟรชรายการ</button>
       </div>

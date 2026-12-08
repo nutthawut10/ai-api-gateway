@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=6" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -302,16 +302,17 @@
         <section id="page-nodes" class="page hidden">
           <div class="page-head">
             <div>
-              <h2>Colab &amp; Local LLM Nodes</h2>
-              <p class="muted small">จัดการ Google Colab GPU Workers &amp; Local Ollama LLM ผ่าน Outbound WebSocket พร้อมควบคุมโมเดลจากระยะไกล</p>
+              <h2>Colab GPU &amp; Local Backup Fleet</h2>
+              <p class="muted small">ควบคุมเครื่อง Google Colab (Primary) และ Local Ollama (Backup Failover) สั่งหยุด/รัน, ติดตามเวลาใกล้ตัด และจัดการโมเดลใหญ่/Vision/OCR/Coding</p>
             </div>
             <div class="head-actions">
               <button class="btn btn-ghost btn-pill btn-sm" onclick="loadNodesPage()">รีเฟรช</button>
-              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="openCreateNodeModal()">+ เพิ่ม Colab Node</button>
+              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="openCreateNodeModal()">+ เพิ่มเครื่อง Colab / Local</button>
             </div>
           </div>
 
-          <div id="nodes-page-grid" class="nodes-grid"></div>
+          <div id="nodes-fleet-summary" class="kpi-grid-5"></div>
+          <div id="nodes-page-grid" class="nodes-fleet-list"></div>
         </section>
 
         <!-- PAGE 3: API KEYS & QUOTA -->
@@ -547,6 +548,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>
