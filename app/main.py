@@ -2142,9 +2142,17 @@ async def v1_ocr_extract(request: Request, response: Response):
 _AUDIO_STAGE_DIR = Path("/tmp/ai_gw_audio_stage")
 _AUDIO_STAGE_TOKENS: dict[str, Path] = {}
 _WHISPER_ACTIVE_NODES: dict[str, int] = {}
+_WHISPER_FUTURES: dict[str, asyncio.Future] = {}
+_WHISPER_JOB_TOKENS: dict[str, str] = {}
 
 _COLAB_WHISPER_RUNNER_PY = r'''
-import json, os, subprocess, sys, tempfile, urllib.request
+import json, os, subprocess, sys, tempfile, traceback, urllib.request
+
+def post_callback(url, payload):
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        resp.read()
 
 def ensure_faster_whisper():
     try:
@@ -2157,13 +2165,14 @@ def main():
     stage_url = sys.argv[1]
     ext = sys.argv[2] or ".mp3"
     lang = (sys.argv[3] or "auto").strip().lower()
+    callback_url = sys.argv[4]
     lang_arg = None if (not lang or lang == "auto") else lang[:8]
 
     in_path = ""
     wav_path = ""
     try:
         ensure_faster_whisper()
-        import ctranslate2
+        import ctranslate2, wave, numpy as np
         from faster_whisper import WhisperModel
 
         with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as f_in:
@@ -2201,7 +2210,6 @@ def main():
             model = WhisperModel("small", device="cpu", compute_type="int8")
             device = "cpu/int8"
 
-        import wave, numpy as np
         with wave.open(wav_path, "rb") as wf:
             pcm = wf.readframes(wf.getnframes())
         audio_np = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -2229,9 +2237,12 @@ def main():
             "device": device,
             "model": f"faster-whisper-{model_name}",
         }
-        print("<<<WHISPER_JSON_START>>>")
-        print(json.dumps(out, ensure_ascii=False))
-        print("<<<WHISPER_JSON_END>>>")
+        post_callback(callback_url, out)
+    except Exception as exc:
+        try:
+            post_callback(callback_url, {"ok": False, "error": f"{exc}\n{traceback.format_exc()[-400:]}"})
+        except Exception:
+            pass
     finally:
         for p in (in_path, wav_path):
             if p and os.path.exists(p):
@@ -2239,6 +2250,11 @@ def main():
                     os.remove(p)
                 except OSError:
                     pass
+        try:
+            if os.path.isfile(sys.argv[0]) and "/tmp/whisper_job_" in sys.argv[0]:
+                os.remove(sys.argv[0])
+        except OSError:
+            pass
 
 if __name__ == "__main__":
     main()
@@ -2258,11 +2274,30 @@ def get_internal_audio_stage(token: str):
     return FileResponse(str(p), media_type="application/octet-stream")
 
 
+@app.post("/api/internal/whisper-callback/{token}")
+async def post_internal_whisper_callback(token: str, request: Request):
+    fut = _WHISPER_FUTURES.get(token)
+    if not fut:
+        return {"ok": False, "detail": "No active whisper job for token"}
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {"ok": False, "error": "Invalid JSON callback from worker"}
+    if not fut.done():
+        fut.set_result(payload)
+    return {"ok": True}
+
+
 @app.post("/v1/audio/transcriptions/{job_id}/cancel")
 async def v1_cancel_audio_transcription(job_id: str, request: Request):
     resolve_gateway_caller(request, required_scope="llm")
     safe_jid = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)[:64]
     nid = _WHISPER_ACTIVE_NODES.pop(safe_jid, None)
+    tok = _WHISPER_JOB_TOKENS.pop(safe_jid, None)
+    if tok:
+        fut = _WHISPER_FUTURES.pop(tok, None)
+        if fut and not fut.done():
+            fut.set_result({"ok": False, "cancelled": True, "error": "Cancelled by user (Kill Process)"})
     killed = False
     if nid and node_ws_registry.is_online(nid):
         try:
@@ -2308,6 +2343,9 @@ async def v1_audio_transcriptions(request: Request, response: Response):
 
     total = 0
     max_bytes = 150 * 1024 * 1024
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+
     try:
         with open(staged_path, "wb") as f_out:
             while True:
@@ -2322,30 +2360,36 @@ async def v1_audio_transcriptions(request: Request, response: Response):
             raise HTTPException(status_code=400, detail="ไฟล์เสียงว่างเปล่า")
 
         _AUDIO_STAGE_TOKENS[token] = staged_path
+        _WHISPER_FUTURES[token] = fut
+        _WHISPER_JOB_TOKENS[safe_jid] = token
         stage_url = f"https://ai.nutthawut.dev/api/internal/audio-stage/{token}"
         runner_url = "https://ai.nutthawut.dev/api/internal/whisper-runner.py"
+        callback_url = f"https://ai.nutthawut.dev/api/internal/whisper-callback/{token}"
 
         node = ws_nodes[0]
         nid = int(node["id"])
         _WHISPER_ACTIVE_NODES[safe_jid] = nid
         t0 = time.perf_counter()
 
-        cmd = (
+        # Launch asynchronously on Colab via nohup so exec_cmd finishes in <1s (never hits 30s exec_cmd timeout!)
+        launch_cmd = (
             f"curl -sS '{runner_url}' -o /tmp/whisper_job_{safe_jid}.py && "
-            f"python3 /tmp/whisper_job_{safe_jid}.py '{stage_url}' '{ext}' '{language}'; "
-            f"rm -f /tmp/whisper_job_{safe_jid}.py"
+            f"nohup python3 /tmp/whisper_job_{safe_jid}.py '{stage_url}' '{ext}' '{language}' '{callback_url}' "
+            f">/tmp/whisper_job_{safe_jid}.log 2>&1 </dev/null & echo LAUNCHED"
         )
-        res = await node_ws_registry.call(nid, "exec_cmd", {"command": cmd}, timeout=540.0)
+        launch_res = await node_ws_registry.call(nid, "exec_cmd", {"command": launch_cmd}, timeout=25.0)
+        if "LAUNCHED" not in str((launch_res or {}).get("stdout") or ""):
+            raise RuntimeError(f"Failed to launch Colab Whisper job: {(launch_res or {}).get('stderr') or launch_res}")
+
+        try:
+            parsed = await asyncio.wait_for(fut, timeout=540.0)
+        except asyncio.TimeoutError:
+            raise RuntimeError("Colab GPU Whisper timed out after 9 minutes")
+
         lat = round((time.perf_counter() - t0) * 1000.0, 1)
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            raise RuntimeError(str((parsed or {}).get("error") or "Colab Whisper returned error"))
 
-        stdout_text = str((res or {}).get("stdout") or "")
-        stderr_text = str((res or {}).get("stderr") or "")
-        m = re.search(r"<<<WHISPER_JSON_START>>>\s*(\{.*?\})\s*<<<WHISPER_JSON_END>>>", stdout_text, re.DOTALL)
-        if not m:
-            err_msg = (stderr_text or stdout_text)[-400:].strip() or "Whisper worker returned no output"
-            raise RuntimeError(err_msg)
-
-        parsed = json.loads(m.group(1))
         parsed["worker_name"] = node.get("node_name") or f"node-{nid}"
         parsed["gpu_name"] = node.get("gpu_name") or ""
         parsed["latency_ms"] = lat
@@ -2369,6 +2413,8 @@ async def v1_audio_transcriptions(request: Request, response: Response):
         return JSONResponse(status_code=502, content={"error": {"message": f"Colab Whisper failed: {exc}"}})
     finally:
         _WHISPER_ACTIVE_NODES.pop(safe_jid, None)
+        _WHISPER_JOB_TOKENS.pop(safe_jid, None)
+        _WHISPER_FUTURES.pop(token, None)
         _AUDIO_STAGE_TOKENS.pop(token, None)
         if staged_path.exists():
             try:
