@@ -680,68 +680,161 @@ async function inspectLogDrawer(id) {
   }
 }
 
-// ==================== 2. Colab & Local Machine Manager + Remote Inspector (v3) ====================
+// ==================== 2. Modern Fleet, Auto-Sleep/Wake & Groq Cloud Control (v3.5) ====================
 async function loadNodesPage() {
   const wrap = $('nodes-page-grid');
   try {
-    const [res, tokRes, policyRes] = await Promise.all([
+    const [res, tokRes, policyRes, groqRes] = await Promise.all([
       api('/api/nodes'),
       api('/api/tokens/monitor').catch(() => null),
       api('/api/nodes/fleet-policy').catch(() => null),
+      api('/api/groq/status').catch(() => null),
     ]);
     state.nodes = res.nodes || [];
+    state.fleetPolicy = policyRes || {};
+    state.groqStatus = groqRes || {};
     const tokenUsageMap = {};
     if (tokRes) {
       [...(tokRes.local?.nodes || []), ...(tokRes.colab?.nodes || [])].forEach(x => { tokenUsageMap[x.id] = x.used_today || 0; });
     }
     const isAdmin = state.user?.role === 'admin';
 
-    const fb = $('nodes-failover-bar');
-    if (fb && policyRes) {
-      const chainHtml = (policyRes.routing_chain || []).map((c, idx) => {
-        const dot = c.status === 'ONLINE' ? 'badge-success' : c.status === 'MAINTENANCE' ? 'badge-warn' : 'badge-danger';
-        return `${idx > 0 ? '<span class="muted">→</span>' : ''}<span class="badge ${dot} mono">${esc(c.node_name)}</span>`;
-      }).join(' ') || '<span class="muted small">ยังไม่มีเส้นทาง</span>';
-      fb.innerHTML = `
-        <div class="route-chain">
-          <span class="muted small" style="font-weight:600;">Auto-Route:</span>
-          ${chainHtml}
-        </div>
-        <div class="row-gap">
-          <label class="ios-switch-wrap">
-            <input type="checkbox" class="ios-switch-input" id="fp-autofailover" ${policyRes.auto_failover_enabled ? 'checked' : ''} ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" />
-            <span class="ios-switch"></span>
-            <span class="ios-switch-label">Auto เปลี่ยนเครื่อง</span>
-          </label>
-          <select id="fp-rotate-min" class="input-sm" style="min-width:130px;" ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" title="สลับเครื่องอัตโนมัติเมื่อเวลา Colab เหลือน้อยกว่า">
-            <option value="30" ${policyRes.auto_rotate_minutes == 30 ? 'selected' : ''}>สลับก่อนตัด 30น.</option>
-            <option value="60" ${policyRes.auto_rotate_minutes == 60 ? 'selected' : ''}>สลับก่อนตัด 60น.</option>
-            <option value="120" ${policyRes.auto_rotate_minutes == 120 ? 'selected' : ''}>สลับก่อนตัด 120น.</option>
-          </select>
-        </div>
-      `;
-    }
-    if (!state.nodes.length) {
-      wrap.innerHTML = '<div class="bento-card glass muted small" style="grid-column:1/-1;">ยังไม่มี Node — กด "+ เพิ่ม Colab Node" เพื่อสร้าง Secret และเชื่อมต่อเครื่อง Local หรือ Google Colab</div>';
-      return;
-    }
+    // 1. Compact 4-pill Stat Strip
     const fleetEl = $('nodes-fleet-summary');
     if (fleetEl) {
       const colabNodes = state.nodes.filter(x => x.node_type !== 'local');
       const localNodes = state.nodes.filter(x => x.node_type === 'local');
       const onlineColab = colabNodes.filter(x => x.status === 'ONLINE').length;
+      const sleepingColab = colabNodes.filter(x => x.is_sleeping).length;
       const onlineLocal = localNodes.filter(x => x.status === 'ONLINE').length;
       const totalVramGb = (state.nodes.reduce((a, x) => a + (x.status === 'ONLINE' ? Number(x.vram_total_mb || 0) : 0), 0) / 1024).toFixed(1);
-      const modelSet = new Set();
-      state.nodes.forEach(x => (x.supported_models || '').split(',').map(s => s.trim()).filter(Boolean).forEach(m => modelSet.add(m)));
-      const risky = colabNodes.filter(x => x.cutoff_risk === 'warning' || x.cutoff_risk === 'critical').length;
+      const groqOn = groqRes && groqRes.enabled && groqRes.has_api_key;
       fleetEl.innerHTML = `
-        <div class="bento-card glass kpi-card"><div class="kpi-label">Colab GPU (Primary)</div><div class="kpi-val tabular">${onlineColab} / ${colabNodes.length}</div><div class="kpi-sub">Active Workers</div></div>
-        <div class="bento-card glass kpi-card"><div class="kpi-label">Local LLM (Backup)</div><div class="kpi-val tabular">${onlineLocal} / ${localNodes.length}</div><div class="kpi-sub">Auto Failover</div></div>
-        <div class="bento-card glass kpi-card"><div class="kpi-label">Online VRAM / RAM</div><div class="kpi-val tabular">${totalVramGb} GB</div><div class="kpi-sub">Active Pool</div></div>
-        <div class="bento-card glass kpi-card"><div class="kpi-label">Loaded Models</div><div class="kpi-val tabular">${modelSet.size}</div><div class="kpi-sub">Ready to Serve</div></div>
-        <div class="bento-card glass kpi-card"><div class="kpi-label">Colab Session Alert</div><div class="kpi-val tabular" style="color:${risky ? 'var(--ios-orange)' : 'var(--ios-green)'}">${risky ? risky + ' ใกล้ตัด' : 'ปกติ'}</div><div class="kpi-sub">Cutoff Predictor</div></div>
+        <div class="bento-card glass fleet-stat-pill">
+          <div><div class="kpi-label">Colab GPU</div><div class="kpi-val tabular">${onlineColab} / ${colabNodes.length}</div></div>
+          <div class="kpi-sub">${sleepingColab ? `${sleepingColab} พักเครื่อง` : (onlineColab ? 'กำลังทำงาน' : 'พร้อมปลุก')}</div>
+        </div>
+        <div class="bento-card glass fleet-stat-pill">
+          <div><div class="kpi-label">Local Backup</div><div class="kpi-val tabular">${onlineLocal} / ${localNodes.length}</div></div>
+          <div class="kpi-sub">WS Auto-Failover</div>
+        </div>
+        <div class="bento-card glass fleet-stat-pill">
+          <div><div class="kpi-label">Groq Cloud LPU</div><div class="kpi-val" style="color:${groqOn ? 'var(--ios-green)' : 'var(--ios-orange)'}">${groqOn ? 'ONLINE' : 'OFF'}</div></div>
+          <div class="kpi-sub tabular">${Number(groqRes?.requests_today || 0).toLocaleString()} reqs วันนี้</div>
+        </div>
+        <div class="bento-card glass fleet-stat-pill">
+          <div><div class="kpi-label">Active VRAM/RAM</div><div class="kpi-val tabular">${totalVramGb} GB</div></div>
+          <div class="kpi-sub">${policyRes?.auto_idle_shutdown_enabled ? `Idle ปิด ${policyRes.auto_idle_shutdown_minutes || 20}น.` : 'Idle Shutdown ปิด'}</div>
+        </div>
       `;
+    }
+
+    // 2. Unified Auto-Route + Auto-Shutdown + Auto-Wake Policy Bar
+    const fb = $('nodes-failover-bar');
+    if (fb && policyRes) {
+      const chainHtml = (policyRes.routing_chain || []).map((c, idx) => {
+        const dot = c.status === 'ONLINE' ? 'badge-success' : c.status === 'SLEEPING' ? 'badge-sleep' : c.status === 'MAINTENANCE' ? 'badge-warn' : 'badge-danger';
+        return `${idx > 0 ? '<span class="muted">→</span>' : ''}<span class="badge ${dot} mono">${esc(c.node_name)}</span>`;
+      }).join(' ') || '<span class="muted small">ยังไม่มีเส้นทาง</span>';
+      const idleMin = Number(policyRes.auto_idle_shutdown_minutes || 20);
+      fb.innerHTML = `
+        <div class="fleet-policy-row">
+          <div class="route-chain">
+            <span class="muted small" style="font-weight:600;">Auto-Route:</span>
+            ${chainHtml}
+          </div>
+          <div class="fleet-policy-controls">
+            <label class="ios-switch-wrap" title="สลับเครื่องสำรองอัตโนมัติเมื่อเครื่องหลักไม่พร้อม">
+              <input type="checkbox" class="ios-switch-input" id="fp-autofailover" ${policyRes.auto_failover_enabled ? 'checked' : ''} ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" />
+              <span class="ios-switch"></span>
+              <span class="ios-switch-label">Auto Failover</span>
+            </label>
+            <label class="ios-switch-wrap" title="ปิด/พัก Colab อัตโนมัติเมื่อไม่มีคำขอใช้งานจริงตามเวลาที่กำหนด">
+              <input type="checkbox" class="ios-switch-input" id="fp-autoidle" ${policyRes.auto_idle_shutdown_enabled ? 'checked' : ''} ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" />
+              <span class="ios-switch"></span>
+              <span class="ios-switch-label">Auto Shutdown</span>
+            </label>
+            <select id="fp-idle-min" class="input-sm" ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" title="เวลาว่างก่อนปิดเครื่อง Colab อัตโนมัติ">
+              ${[10, 15, 20, 30, 60].map(m => `<option value="${m}" ${idleMin === m ? 'selected' : ''}>ว่าง ${m}น. ปิด</option>`).join('')}
+            </select>
+            <label class="ios-switch-wrap" title="สั่งปลุก Colab อัตโนมัติเมื่อมีคำขอใช้งานจริงเข้ามา">
+              <input type="checkbox" class="ios-switch-input" id="fp-autowake" ${policyRes.auto_wake_enabled ? 'checked' : ''} ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" />
+              <span class="ios-switch"></span>
+              <span class="ios-switch-label">Auto Start Colab</span>
+            </label>
+            <select id="fp-rotate-min" class="input-sm" ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" title="สลับเครื่องอัตโนมัติเมื่อเวลา Colab เหลือน้อยกว่า">
+              <option value="30" ${policyRes.auto_rotate_minutes == 30 ? 'selected' : ''}>ตัดรอบ 30น.</option>
+              <option value="60" ${policyRes.auto_rotate_minutes == 60 ? 'selected' : ''}>ตัดรอบ 60น.</option>
+              <option value="120" ${policyRes.auto_rotate_minutes == 120 ? 'selected' : ''}>ตัดรอบ 120น.</option>
+            </select>
+            ${isAdmin ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openWakeWebhookModal()" title="ตั้งค่า Webhook สำหรับปลุก Colab">ตั้งค่า Wake</button>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
+    // 3. Compact Groq Cloud LPU Manager Card
+    const gp = $('nodes-groq-panel');
+    if (gp) {
+      const g = groqRes || {};
+      const rl = g.rate_limits || {};
+      const rlPill = rl.limit_tokens
+        ? `<span class="badge badge-info mono">TPM: ${Number(rl.remaining_tokens || 0).toLocaleString()}/${Number(rl.limit_tokens).toLocaleString()}</span>`
+        : '';
+      const groqOn = Boolean(g.enabled && g.has_api_key);
+      gp.innerHTML = `
+        <div class="groq-head">
+          <div class="row-gap">
+            <strong style="font-size:0.95rem;">Groq Cloud LPU Engine</strong>
+            <span class="badge ${groqOn ? 'badge-success' : 'badge-warn'}">${groqOn ? 'READY' : (g.has_api_key ? 'PAUSED' : 'NO KEY')}</span>
+            <span class="badge badge-muted mono">${esc(g.api_key_masked || 'ยังไม่ตั้งค่า Key')}</span>
+            ${rlPill}
+            <span class="muted small tabular">วันนี้: ${Number(g.requests_today || 0).toLocaleString()} reqs · ${Number(g.tokens_today || 0).toLocaleString()} tok</span>
+          </div>
+          <div class="row-gap">
+            <label class="ios-switch-wrap">
+              <input type="checkbox" class="ios-switch-input" id="fg-enabled" ${g.enabled !== false ? 'checked' : ''} ${!isAdmin ? 'disabled' : ''} />
+              <span class="ios-switch"></span>
+              <span class="ios-switch-label">เปิดใช้ Groq</span>
+            </label>
+            ${isAdmin ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="testFleetGroq()">ทดสอบ &amp; ดึงโมเดล</button>` : ''}
+            ${isAdmin ? `<button class="btn btn-primary btn-pill btn-xs" onclick="saveFleetGroq()">บันทึก Groq</button>` : ''}
+          </div>
+        </div>
+        <div class="groq-grid">
+          <div class="groq-field">
+            <label>Groq API Key (ใส่เฉพาะเมื่อต้องการเปลี่ยน)</label>
+            <input type="password" id="fg-key" class="input-sm mono" placeholder="${esc(g.api_key_masked || 'gsk_...')}" ${!isAdmin ? 'disabled' : ''} />
+          </div>
+          <div class="groq-field">
+            <label>Primary LLM Model</label>
+            <select id="fg-llm" class="input-sm mono" ${!isAdmin ? 'disabled' : ''}>
+              ${[...new Set([g.llm_model || 'openai/gpt-oss-120b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'qwen/qwen3-32b', 'llama-3.1-8b-instant'])].map(m => `<option value="${esc(m)}" ${g.llm_model === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="groq-field">
+            <label>Whisper Model</label>
+            <select id="fg-whisper" class="input-sm mono" ${!isAdmin ? 'disabled' : ''}>
+              ${[...new Set([g.whisper_model || 'whisper-large-v3', 'whisper-large-v3', 'whisper-large-v3-turbo'])].map(m => `<option value="${esc(m)}" ${g.whisper_model === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="groq-field">
+            <label>Routing Priority</label>
+            <select id="fg-route" class="input-sm" ${!isAdmin ? 'disabled' : ''}>
+              <option value="auto" ${g.llm_provider === 'auto' ? 'selected' : ''}>Auto (Colab ↔ Groq)</option>
+              <option value="groq" ${g.llm_provider === 'groq' ? 'selected' : ''}>Groq หลัก (เร็วสุด)</option>
+              <option value="colab" ${g.llm_provider === 'colab' ? 'selected' : ''}>Colab GPU หลัก</option>
+              <option value="local" ${g.llm_provider === 'local' ? 'selected' : ''}>Local PC หลัก</option>
+            </select>
+          </div>
+        </div>
+        <div id="fg-test-out" class="muted small hidden"></div>
+      `;
+    }
+
+    if (!state.nodes.length) {
+      wrap.innerHTML = '<div class="bento-card glass muted small" style="grid-column:1/-1;">ยังไม่มี Node — กด "+ เพิ่มเครื่อง" เพื่อเชื่อมต่อเครื่อง Local หรือ Google Colab</div>';
+      return;
     }
 
     wrap.innerHTML = state.nodes.map(n => {
@@ -751,8 +844,10 @@ async function loadNodesPage() {
       const tokUsed = Number(tokenUsageMap[n.id] || 0);
       const tokLimit = Math.max(1, Number(n.daily_token_limit || 500000));
       const tokPct = Math.min(100, (tokUsed / tokLimit) * 100).toFixed(1);
-      const stCls = n.status === 'ONLINE' ? 'badge-success' : n.status === 'MAINTENANCE' ? 'badge-warn' : 'badge-danger';
+      const isSleeping = Boolean(n.is_sleeping);
       const isPaused = n.status === 'MAINTENANCE';
+      const stCls = n.status === 'ONLINE' ? 'badge-success' : isSleeping ? 'badge-sleep' : isPaused ? 'badge-warn' : 'badge-danger';
+      const stLabel = isSleeping ? 'SLEEPING' : isPaused ? 'PAUSED' : n.status;
       const isLocal = n.node_type === 'local';
       const isPrimary = (n.role_tier || (n.priority <= 10 ? 'PRIMARY' : 'BACKUP')) === 'PRIMARY';
 
@@ -761,46 +856,45 @@ async function loadNodesPage() {
         if (n.remaining_minutes != null && (n.status === 'ONLINE' || n.ws_connected)) {
           const rh = Math.floor(n.remaining_minutes / 60);
           const rm = n.remaining_minutes % 60;
-          const riskBadge = n.cutoff_risk === 'critical' ? 'ใกล้ตัด!' : n.cutoff_risk === 'warning' ? 'เตือน' : 'ปลอดภัย';
+          const idleTxt = ` • ว่าง ${n.idle_minutes || 0}/${n.idle_limit_minutes || 20}น.`;
           sessionHtml = renderProgressRow(
-            `Colab Cutoff (${riskBadge})`,
-            `เหลือ ~${rh}ชม. ${rm}น. • ตัด ~${n.estimated_cutoff_at || '-'}`,
+            `Session${idleTxt}`,
+            `เหลือ ~${rh}ชม.${rm}น. (${n.estimated_cutoff_at || '-'})`,
             n.session_percent || 0
           );
+        } else if (isSleeping) {
+          sessionHtml = `<div class="small" style="color:#A855F7;">พักเครื่องอัตโนมัติ (${esc(n.sleep_reason || 'idle')}) เมื่อ ${esc(n.sleep_at || '-')} — จะปลุกอัตโนมัติเมื่อมีคำขอใช้งาน</div>`;
         } else {
-          sessionHtml = `<div class="muted small">Colab Session: ยังไม่ได้เชื่อมต่อ (กด "เปิด Google Colab ↗" แล้ว Run all)</div>`;
+          sessionHtml = `<div class="muted small">ยังไม่ได้เชื่อมต่อ (กด "ปลุก Colab" หรือ "เปิด Colab ↗")</div>`;
         }
       }
 
       const modelChips = (n.supported_models || '').split(',').map(s => s.trim()).filter(Boolean)
-        .map(m => `<span class="badge badge-muted mono">${esc(m)}</span>`).join(' ') || '<span class="muted small">ยังไม่มีโมเดล</span>';
+        .slice(0, 4).map(m => `<span class="badge badge-muted mono">${esc(m)}</span>`).join(' ') || '<span class="muted small">ยังไม่มีโมเดล</span>';
 
       return `
-        <div class="bento-card glass fleet-node-card">
+        <div class="bento-card glass fleet-node-card ${isSleeping ? 'is-sleeping' : ''}">
           <div class="fleet-node-top">
             <div class="row-gap">
               <div class="node-title">${esc(n.node_name)}</div>
               <span class="badge ${isPrimary ? 'badge-info' : 'badge-muted'}">${isPrimary ? 'PRIMARY' : 'BACKUP'}</span>
-              <span class="badge ${isLocal ? 'badge-info' : 'badge-warn'}">${isLocal ? 'Local PC' : 'Colab GPU'}</span>
-              <span class="badge badge-muted">${esc(n.runtime_tier || (isLocal ? 'Local PC' : 'Free T4'))}</span>
+              <span class="badge badge-muted">${isLocal ? 'Local PC' : (esc(n.runtime_tier || 'Free T4'))}</span>
             </div>
             <div class="row-gap">
-              ${n.ws_connected ? '<span class="badge badge-success">WS Live</span>' : ''}
-              <span class="badge ${stCls}">${isPaused ? 'PAUSED' : esc(n.status)}</span>
+              ${n.ws_connected ? '<span class="badge badge-success">WS</span>' : ''}
+              <span class="badge ${stCls}">${esc(stLabel)}</span>
             </div>
           </div>
 
           <div class="fleet-node-body">
-            <div class="fleet-meta-grid">
-              <div class="small"><strong>${esc(n.gpu_name || 'Waiting for hardware telemetry...')}</strong></div>
-              ${n.google_account ? `<div class="small muted">Google Account: <strong class="mono" style="color:var(--text);">${esc(n.google_account)}</strong></div>` : ''}
-              ${(n.os_user || n.hostname) ? `<div class="muted small mono">Host: ${esc(n.os_user || 'user')}@${esc(n.hostname || '-')} • Priority #${n.priority}</div>` : ''}
-              <div class="row-gap" style="margin-top:0.2rem;">${modelChips}</div>
-              <div class="muted small tabular">Heartbeat: ${esc(n.last_heartbeat_at || '-')} • Latency: ${n.latency_ms || 0}ms • Up ${formatUptime(n.uptime_seconds)}</div>
+            <div class="fleet-meta-compact">
+              <div class="small"><strong>${esc(n.gpu_name || 'Awaiting Telemetry')}</strong>${n.google_account ? ` · <span class="mono muted">${esc(n.google_account)}</span>` : ''}</div>
+              <div class="row-gap">${modelChips}</div>
+              <div class="muted small tabular">HB: ${esc((n.last_heartbeat_at || '-').slice(11) || '-')} • ${n.latency_ms || 0}ms • Up ${formatUptime(n.uptime_seconds)} • P#${n.priority}</div>
             </div>
             <div class="fleet-bars-grid">
               ${renderProgressRow(isLocal ? 'System RAM' : 'GPU VRAM', `${vramUsed.toLocaleString()} / ${Number(n.vram_total_mb || 0).toLocaleString()} MB (${vramPct}%)`, vramPct)}
-              ${renderProgressRow('Daily Token Limit', `${tokUsed.toLocaleString()} / ${tokLimit.toLocaleString()} (${tokPct}%)`, tokPct)}
+              ${renderProgressRow('Daily Tokens', `${tokUsed.toLocaleString()} / ${tokLimit.toLocaleString()} (${tokPct}%)`, tokPct)}
               ${sessionHtml}
             </div>
           </div>
@@ -808,18 +902,20 @@ async function loadNodesPage() {
           ${isAdmin ? `
             <div class="fleet-node-footer">
               <div class="row-gap">
-                ${isPaused || n.status !== 'ONLINE'
-                  ? `<button class="btn btn-primary btn-pill btn-xs" onclick="powerNode(${n.id}, 'start')">▶ สั่งรัน</button>`
-                  : `<button class="btn btn-danger-ghost btn-pill btn-xs" onclick="powerNode(${n.id}, 'stop')">⏸ หยุด</button>`}
-                ${!isLocal && n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openRestartNodeModal(${n.id}, '${esc(n.node_name)}')">↻ รีสตาร์ทเครื่อง</button>` : ''}
-                ${!isPrimary && n.status === 'ONLINE' ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="promoteNode(${n.id})">↑ ตั้งเป็นหลัก</button>` : ''}
-                ${!isLocal ? `<a href="${esc(buildColabAuthUrl(n))}" target="_blank" rel="noopener" class="btn btn-primary btn-pill btn-xs">เปิด Colab ↗</a>` : ''}
-                ${n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">โมเดล &amp; Presets</button>` : ''}
-                <button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeInspectorModal(${n.id})">เข้าดูเครื่อง</button>
+                ${!isLocal && n.status !== 'ONLINE'
+                  ? `<button class="btn btn-primary btn-pill btn-xs" onclick="powerNode(${n.id}, 'wake')">⚡ ปลุก Colab</button>`
+                  : isPaused || n.status !== 'ONLINE'
+                    ? `<button class="btn btn-primary btn-pill btn-xs" onclick="powerNode(${n.id}, 'start')">▶ รัน</button>`
+                    : !isLocal
+                      ? `<button class="btn btn-danger-ghost btn-pill btn-xs" onclick="powerNode(${n.id}, 'sleep')">⏻ พักเครื่อง</button>`
+                      : `<button class="btn btn-danger-ghost btn-pill btn-xs" onclick="powerNode(${n.id}, 'stop')">⏸ หยุด</button>`}
+                ${!isLocal ? `<a href="${esc(buildColabAuthUrl(n))}" target="_blank" rel="noopener" class="btn btn-ghost btn-pill btn-xs">เปิด Colab ↗</a>` : ''}
+                ${n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeModelsModal(${n.id}, '${esc(n.node_name)}')">โมเดล</button>` : ''}
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="openNodeInspectorModal(${n.id})">Inspector</button>
               </div>
               <div class="row-gap">
-                ${!isLocal && n.ws_connected ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="powerNode(${n.id}, 'keepalive')">Keep-Alive</button>` : ''}
-                ${!isLocal ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="downloadColabNotebook(${n.id})">.ipynb</button>` : `<button class="btn btn-ghost btn-pill btn-xs" onclick="downloadWorkerScript(${n.id})">Worker</button>`}
+                ${!isPrimary && n.status === 'ONLINE' ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="promoteNode(${n.id})">↑ หลัก</button>` : ''}
+                ${!isLocal ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="downloadColabNotebook(${n.id})">.ipynb</button>` : ''}
                 <button class="btn btn-ghost btn-pill btn-xs" onclick="openEditNodeModal(${n.id})">แก้ไข</button>
                 <button class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteNode(${n.id})">ลบ</button>
               </div>
@@ -1085,12 +1181,90 @@ async function saveFleetPolicy() {
     await api('/api/nodes/fleet-policy', {
       method: 'PATCH',
       body: JSON.stringify({
-        auto_failover_enabled: $('fp-autofailover')?.checked,
+        auto_failover_enabled: Boolean($('fp-autofailover')?.checked),
         auto_rotate_minutes: Number($('fp-rotate-min')?.value || 60),
+        auto_idle_shutdown_enabled: Boolean($('fp-autoidle')?.checked),
+        auto_idle_shutdown_minutes: Number($('fp-idle-min')?.value || 20),
+        auto_wake_enabled: Boolean($('fp-autowake')?.checked),
       }),
     });
-    toast('บันทึกนโยบาย Auto เปลี่ยนเครื่องแล้ว', 'success');
+    toast('บันทึกนโยบาย Fleet & Auto-Sleep/Wake แล้ว', 'success');
+    loadNodesPage();
   } catch (err) { toast(err.message, 'error'); }
+}
+
+function openWakeWebhookModal() {
+  const p = state.fleetPolicy || {};
+  openModal('ตั้งค่า Auto-Wake Colab (ปลุกเครื่องเมื่อมีคำขอจริง)', `
+    <div class="form-stack">
+      <label class="ios-switch-wrap">
+        <input type="checkbox" class="ios-switch-input" id="wake-via-local" ${p.auto_wake_via_local_pc !== false ? 'checked' : ''} />
+        <span class="ios-switch"></span>
+        <span class="ios-switch-label">ปลุกผ่านเครื่อง Local PC (WebSocket) อัตโนมัติเมื่อเปิดอยู่</span>
+      </label>
+      <div class="form-group">
+        <label>Auto-Wake Webhook URL (ไม่บังคับ — สำหรับสคริปต์/Playwright ภายนอก)</label>
+        <input type="url" id="wake-webhook-url" value="${esc(p.auto_wake_webhook_url || '')}" placeholder="https://..." />
+      </div>
+      <p class="muted small">เมื่อ Colab ถูกพัก/ปิดอัตโนมัติ และมีคำขอใช้งานจริงเข้ามา ระบบจะยิงสัญญาณปลุก Colab ทันที พร้อมสลับคำขอนั้นไปที่ Groq/Backup ชั่วคราวโดยไม่ให้ระบบล่ม</p>
+      <button class="btn btn-primary btn-pill" onclick="saveWakeWebhook()">บันทึกการตั้งค่า Wake</button>
+    </div>
+  `);
+}
+
+async function saveWakeWebhook() {
+  try {
+    await api('/api/nodes/fleet-policy', {
+      method: 'PATCH',
+      body: JSON.stringify({
+        auto_wake_via_local_pc: Boolean($('wake-via-local')?.checked),
+        auto_wake_webhook_url: ($('wake-webhook-url')?.value || '').trim(),
+      }),
+    });
+    closeModal();
+    toast('บันทึกการตั้งค่า Auto-Wake แล้ว', 'success');
+    loadNodesPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function saveFleetGroq() {
+  const payload = {
+    groq_enabled: Boolean($('fg-enabled')?.checked),
+    groq_llm_model: $('fg-llm')?.value || 'openai/gpt-oss-120b',
+    groq_whisper_model: $('fg-whisper')?.value || 'whisper-large-v3',
+    llm_provider: $('fg-route')?.value || 'auto',
+  };
+  const key = ($('fg-key')?.value || '').trim();
+  if (key) payload.groq_api_key = key;
+  try {
+    await api('/api/groq/config', { method: 'POST', body: JSON.stringify(payload) });
+    toast('บันทึกการตั้งค่า Groq Cloud แล้ว', 'success');
+    loadNodesPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function testFleetGroq() {
+  const out = $('fg-test-out');
+  const payload = { groq_llm_model: $('fg-llm')?.value || 'openai/gpt-oss-120b' };
+  const key = ($('fg-key')?.value || '').trim();
+  if (key) payload.groq_api_key = key;
+  if (out) { out.classList.remove('hidden'); out.textContent = 'กำลังทดสอบ Groq API และดึงรายการโมเดล...'; }
+  try {
+    const res = await api('/api/groq/test', { method: 'POST', body: JSON.stringify(payload) });
+    const llmSel = $('fg-llm');
+    if (llmSel && Array.isArray(res.llm_models) && res.llm_models.length) {
+      const cur = llmSel.value;
+      const merged = [...new Set([cur, ...res.llm_models])].filter(Boolean);
+      llmSel.innerHTML = merged.map(m => `<option value="${esc(m)}" ${m === cur ? 'selected' : ''}>${esc(m)}</option>`).join('');
+    }
+    const rl = res.rate_limits || {};
+    const rlTxt = rl.limit_tokens ? ` · TPM ${rl.remaining_tokens}/${rl.limit_tokens}` : '';
+    if (out) out.textContent = `พร้อมใช้งาน (${res.models_count} โมเดล, ${Math.round(res.latency_ms || 0)}ms${rlTxt}) — "${res.reply}"`;
+    toast(`Groq พร้อมใช้งาน (${res.models_count} โมเดล)`, 'success');
+  } catch (err) {
+    if (out) out.textContent = `ทดสอบไม่สำเร็จ: ${err.message}`;
+    toast(`ทดสอบ Groq ไม่สำเร็จ: ${err.message}`, 'error');
+  }
 }
 
 async function promoteNode(nodeId) {

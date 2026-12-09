@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -319,18 +319,19 @@
         <section id="page-nodes" class="page hidden">
           <div class="page-head">
             <div>
-              <h2>Colab GPU &amp; Local Backup Fleet</h2>
-              <p class="muted small">ควบคุมเครื่อง Google Colab (Primary) และ Local Ollama (Backup Failover) สั่งหยุด/รัน, ติดตามเวลาใกล้ตัด และจัดการโมเดลใหญ่/Vision/OCR/Coding</p>
+              <h2>AI Compute &amp; Groq Control</h2>
+              <p class="muted small">จัดการ Groq Cloud LPU, Google Colab GPU (พักอัตโนมัติเมื่อว่าง &amp; ปลุกเมื่อใช้งานจริง) และ Local Backup</p>
             </div>
             <div class="head-actions">
               <button class="btn btn-ghost btn-pill btn-sm" onclick="loadNodesPage()">รีเฟรช</button>
-              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="openCreateNodeModal()">+ เพิ่มเครื่อง Colab / Local</button>
+              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="openCreateNodeModal()">+ เพิ่มเครื่อง</button>
             </div>
           </div>
 
-          <div id="nodes-fleet-summary" class="kpi-grid-5"></div>
-          <div id="nodes-failover-bar" class="bento-card glass failover-bar"></div>
-          <div id="nodes-page-grid" class="nodes-fleet-list"></div>
+          <div id="nodes-fleet-summary" class="fleet-stat-strip"></div>
+          <div id="nodes-failover-bar" class="bento-card glass fleet-policy-card"></div>
+          <div id="nodes-groq-panel" class="bento-card glass groq-manager-card"></div>
+          <div id="nodes-page-grid" class="nodes-fleet-grid"></div>
         </section>
 
         <!-- PAGE 3: API KEYS & QUOTA -->
@@ -635,6 +636,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>

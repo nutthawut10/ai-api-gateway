@@ -75,8 +75,170 @@ if not logger.handlers:
 
 _APP_STARTED_AT = time.monotonic()
 _VRAM_ALERT_COOLDOWN: dict[int, float] = {}
+_NODE_LAST_ACTIVITY: dict[int, float] = {}
+_NODE_ACTIVITY_DB_SYNC: dict[int, float] = {}
+_NODE_WAKE_COOLDOWN: dict[int, float] = {}
+_GROQ_LAST_RL: dict[str, Any] = {}
 
 init_db()
+
+
+def _record_node_activity(node_id: Optional[int]) -> None:
+    if not node_id:
+        return
+    nid = int(node_id)
+    now_m = time.monotonic()
+    _NODE_LAST_ACTIVITY[nid] = now_m
+    if now_m - _NODE_ACTIVITY_DB_SYNC.get(nid, 0.0) >= 30.0:
+        _NODE_ACTIVITY_DB_SYNC[nid] = now_m
+        try:
+            set_setting(f"node_last_active_{nid}", now_str())
+            set_setting(f"node_sleep_{nid}", "")
+        except Exception:
+            pass
+
+
+def _is_node_busy_with_whisper(node_id: int) -> bool:
+    for j in _ACTIVE_WHISPER_JOBS.values():
+        if j.get("status") == "running" and int(j.get("node_id") or 0) == node_id:
+            return True
+    return False
+
+
+async def _sleep_colab_node(node: dict[str, Any], reason: str = "idle_timeout") -> dict[str, Any]:
+    nid = int(node["id"])
+    ws_online = node_ws_registry.is_online(nid)
+    with db_session() as conn:
+        conn.execute("UPDATE colab_nodes SET status='OFFLINE' WHERE id=?", (nid,))
+    set_setting(f"node_sleep_{nid}", json.dumps({"reason": reason, "at": now_str()}, ensure_ascii=False))
+    if ws_online:
+        try:
+            if str(node.get("node_type") or "colab") != "local":
+                await node_ws_registry.call(nid, "exec_cmd", {"command": "nohup sh -c 'sleep 1; kill -9 1' >/dev/null 2>&1 &"}, timeout=6.0)
+        except Exception:
+            pass
+        try:
+            await node_ws_registry.unregister(nid)
+        except Exception:
+            pass
+    await send_alert_webhook(
+        title=f"Colab Auto-Sleep: {node['node_name']}",
+        message=f"สั่งพัก/ปิดเครื่อง `{node['node_name']}` อัตโนมัติ ({reason}) เพื่อประหยัดโควต้า GPU",
+        severity="info",
+    )
+    return {"ok": True, "node_id": nid, "status": "SLEEPING", "reason": reason}
+
+
+async def _trigger_colab_auto_wake(reason: str = "api_request", target_node_id: Optional[int] = None, force: bool = False) -> dict[str, Any]:
+    auto_wake = get_setting("auto_wake_enabled", "true").lower() == "true"
+    if not force and not auto_wake:
+        return {"triggered": False, "reason": "auto_wake_disabled"}
+
+    with db_session() as conn:
+        if target_node_id:
+            rows = conn.execute("SELECT * FROM colab_nodes WHERE id=?", (target_node_id,)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM colab_nodes WHERE COALESCE(node_type, 'colab') != 'local' AND status != 'MAINTENANCE' ORDER BY priority ASC, id ASC"
+            ).fetchall()
+    if not rows:
+        return {"triggered": False, "reason": "no_colab_node"}
+
+    target = None
+    for r in rows:
+        d = dict(r)
+        if not node_ws_registry.is_online(int(d["id"])):
+            target = d
+            break
+    if not target:
+        return {"triggered": False, "reason": "already_online"}
+
+    nid = int(target["id"])
+    now_m = time.monotonic()
+    if not force and (now_m - _NODE_WAKE_COOLDOWN.get(nid, 0.0)) < 120.0:
+        return {"triggered": False, "reason": "cooldown", "node_name": target["node_name"]}
+    _NODE_WAKE_COOLDOWN[nid] = now_m
+    set_setting(f"node_last_wake_{nid}", now_str())
+
+    colab_url = str(target.get("colab_notebook_url") or "").strip()
+    webhook_url = get_setting("auto_wake_webhook_url", "").strip()
+    via_local = get_setting("auto_wake_via_local_pc", "true").lower() == "true"
+    dispatched: list[str] = []
+
+    if webhook_url:
+        try:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                await client.post(
+                    webhook_url,
+                    json={
+                        "event": "wake_colab",
+                        "node_id": nid,
+                        "node_name": target["node_name"],
+                        "colab_url": colab_url,
+                        "google_account": target.get("google_account") or "",
+                        "reason": reason,
+                    },
+                )
+            dispatched.append("webhook")
+        except Exception as e:
+            logger.warning("Colab wake webhook error: %s", e)
+
+    if via_local and colab_url and colab_url.startswith("http"):
+        with db_session() as conn:
+            local_rows = conn.execute(
+                "SELECT id, node_name FROM colab_nodes WHERE node_type='local' AND status='ONLINE' ORDER BY priority ASC"
+            ).fetchall()
+        for lr in local_rows:
+            lid = int(lr["id"])
+            if node_ws_registry.is_online(lid):
+                try:
+                    safe_url = colab_url.replace('"', "").replace("'", "")
+                    cmd = f'powershell -NoProfile -Command "Start-Process \'{safe_url}\'"'
+                    await node_ws_registry.call(lid, "exec_cmd", {"command": cmd}, timeout=8.0)
+                    dispatched.append(f"local_pc:{lr['node_name']}")
+                    break
+                except Exception:
+                    pass
+
+    await send_alert_webhook(
+        title=f"Colab Auto-Wake: {target['node_name']}",
+        message=f"มีคำขอใช้งานจริง ({reason}) — สั่งปลุก `{target['node_name']}` ผ่าน {', '.join(dispatched) or 'Wake Signal'}",
+        severity="info",
+    )
+    return {"triggered": True, "node_id": nid, "node_name": target["node_name"], "dispatched": dispatched, "colab_url": colab_url}
+
+
+async def _check_and_sleep_idle_colab_nodes() -> list[dict[str, Any]]:
+    enabled = get_setting("auto_idle_shutdown_enabled", "true").lower() == "true"
+    if not enabled:
+        return []
+    try:
+        idle_limit_min = max(5, int(get_setting("auto_idle_shutdown_minutes", "20") or 20))
+    except Exception:
+        idle_limit_min = 20
+
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM colab_nodes WHERE COALESCE(node_type, 'colab') != 'local' AND status='ONLINE'"
+        ).fetchall()
+
+    now_m = time.monotonic()
+    slept: list[dict[str, Any]] = []
+    for r in rows:
+        node = dict(r)
+        nid = int(node["id"])
+        if not node_ws_registry.is_online(nid):
+            continue
+        if _is_node_busy_with_whisper(nid):
+            continue
+        last_act = _NODE_LAST_ACTIVITY.get(nid)
+        if last_act is None:
+            _NODE_LAST_ACTIVITY[nid] = now_m
+            continue
+        idle_sec = now_m - last_act
+        if idle_sec >= idle_limit_min * 60:
+            slept.append(await _sleep_colab_node(node, reason=f"idle_{int(idle_sec // 60)}m"))
+    return slept
 
 
 def _mark_stale_nodes_offline() -> list[dict[str, Any]]:
@@ -122,6 +284,7 @@ async def _background_watchdog_loop() -> None:
                     message=f"Node `{node['node_name']}` ไม่ส่ง Heartbeat เกิน 60 วินาที (ล่าสุด: {node.get('last_heartbeat_at') or '-'})",
                     severity="critical",
                 )
+            await _check_and_sleep_idle_colab_nodes()
             cycle += 1
             if cycle % 120 == 0:
                 await asyncio.to_thread(_prune_old_records)
@@ -257,13 +420,18 @@ class NodeUpdateIn(BaseModel):
 
 
 class NodePowerIn(BaseModel):
-    action: str = Field(..., pattern="^(start|stop|keepalive|restart_ollama|restart_runtime)$")
+    action: str = Field(..., pattern="^(start|stop|sleep|wake|keepalive|restart_ollama|restart_runtime)$")
 
 
 class FleetPolicyIn(BaseModel):
     auto_failover_enabled: Optional[bool] = None
     auto_rotate_minutes: Optional[int] = Field(None, ge=10, le=360)
     lb_strategy: Optional[str] = Field(None, pattern="^(least_latency|round_robin)$")
+    auto_idle_shutdown_enabled: Optional[bool] = None
+    auto_idle_shutdown_minutes: Optional[int] = Field(None, ge=5, le=240)
+    auto_wake_enabled: Optional[bool] = None
+    auto_wake_via_local_pc: Optional[bool] = None
+    auto_wake_webhook_url: Optional[str] = Field(None, max_length=400)
 
 
 class NodeModelActionIn(BaseModel):
@@ -636,8 +804,21 @@ def _format_node_public(r: dict[str, Any]) -> dict[str, Any]:
         else:
             cutoff_risk = "offline"
 
+    nid = int(r["id"])
+    sleep_raw = get_setting(f"node_sleep_{nid}", "") if status_val != "ONLINE" else ""
+    sleep_info = {}
+    if sleep_raw:
+        try:
+            sleep_info = json.loads(sleep_raw)
+        except Exception:
+            sleep_info = {"reason": "idle"}
+    is_sleeping = bool(sleep_raw) and status_val == "OFFLINE"
+    idle_limit_min = max(5, int(get_setting("auto_idle_shutdown_minutes", "20") or 20))
+    last_act_m = _NODE_LAST_ACTIVITY.get(nid)
+    idle_min = int((time.monotonic() - last_act_m) // 60) if (last_act_m is not None and status_val == "ONLINE") else 0
+
     return {
-        "id": r["id"],
+        "id": nid,
         "node_name": r["node_name"],
         "node_type": ntype,
         "role_tier": "PRIMARY" if prio <= 10 else "BACKUP",
@@ -664,6 +845,13 @@ def _format_node_public(r: dict[str, Any]) -> dict[str, Any]:
         "cutoff_risk": cutoff_risk,
         "estimated_cutoff_at": estimated_cutoff_at,
         "last_heartbeat_at": r.get("last_heartbeat_at"),
+        "last_activity_at": get_setting(f"node_last_active_{nid}", "") or None,
+        "last_wake_at": get_setting(f"node_last_wake_{nid}", "") or None,
+        "is_sleeping": is_sleeping,
+        "sleep_reason": sleep_info.get("reason") or "",
+        "sleep_at": sleep_info.get("at") or "",
+        "idle_minutes": idle_min,
+        "idle_limit_minutes": idle_limit_min,
         "created_at": r.get("created_at"),
     }
 
@@ -1185,6 +1373,19 @@ async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, An
             "message": f"เปิดรับงานบน {node['node_name']} แล้ว" if ws_online else f"ปลดโหมดหยุดชั่วคราวแล้ว (รอเปิด Worker บน {node['node_name']})",
         }
 
+    if payload.action == "sleep":
+        res = await _sleep_colab_node(node, reason="manual_sleep")
+        return {**res, "action": "sleep", "message": f"พัก/ปิดเครื่อง {node['node_name']} แล้ว (รอปลุกอัตโนมัติเมื่อมีการใช้งาน)"}
+
+    if payload.action == "wake":
+        res = await _trigger_colab_auto_wake(reason="manual_wake", target_node_id=node_id, force=True)
+        return {
+            "ok": True,
+            "action": "wake",
+            **res,
+            "message": f"ส่งคำสั่งปลุก {node['node_name']} แล้ว ({', '.join(res.get('dispatched') or ['กำลังรอเชื่อมต่อ'])})" if res.get("triggered") else f"{node['node_name']}: {res.get('reason')}",
+        }
+
     if payload.action == "restart_ollama":
         if not ws_online:
             raise HTTPException(status_code=400, detail="Node ออฟไลน์อยู่ ไม่สามารถรีสตาร์ท Ollama ได้")
@@ -1251,6 +1452,11 @@ def get_fleet_policy(_: dict[str, Any] = Depends(get_current_user)):
     auto_failover = get_setting("auto_failover_enabled", "true").lower() == "true"
     auto_rotate_min = int(get_setting("auto_rotate_minutes", "60") or 60)
     lb_strategy = get_setting("lb_strategy", "least_latency")
+    idle_enabled = get_setting("auto_idle_shutdown_enabled", "true").lower() == "true"
+    idle_minutes = int(get_setting("auto_idle_shutdown_minutes", "20") or 20)
+    wake_enabled = get_setting("auto_wake_enabled", "true").lower() == "true"
+    wake_local = get_setting("auto_wake_via_local_pc", "true").lower() == "true"
+    wake_webhook = get_setting("auto_wake_webhook_url", "")
     with db_session() as conn:
         rows = conn.execute("SELECT id, node_name, node_type, status, priority FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()
     chain = [
@@ -1258,7 +1464,7 @@ def get_fleet_policy(_: dict[str, Any] = Depends(get_current_user)):
             "id": r["id"],
             "node_name": r["node_name"],
             "node_type": r["node_type"],
-            "status": r["status"],
+            "status": "SLEEPING" if (r["status"] == "OFFLINE" and get_setting(f"node_sleep_{r['id']}", "")) else r["status"],
             "priority": r["priority"],
         }
         for r in rows
@@ -1267,6 +1473,11 @@ def get_fleet_policy(_: dict[str, Any] = Depends(get_current_user)):
         "auto_failover_enabled": auto_failover,
         "auto_rotate_minutes": auto_rotate_min,
         "lb_strategy": lb_strategy,
+        "auto_idle_shutdown_enabled": idle_enabled,
+        "auto_idle_shutdown_minutes": idle_minutes,
+        "auto_wake_enabled": wake_enabled,
+        "auto_wake_via_local_pc": wake_local,
+        "auto_wake_webhook_url": wake_webhook,
         "routing_chain": chain,
     }
 
@@ -1279,6 +1490,16 @@ def update_fleet_policy(payload: FleetPolicyIn, _: dict[str, Any] = Depends(requ
         set_setting("auto_rotate_minutes", str(payload.auto_rotate_minutes))
     if payload.lb_strategy is not None:
         set_setting("lb_strategy", payload.lb_strategy)
+    if payload.auto_idle_shutdown_enabled is not None:
+        set_setting("auto_idle_shutdown_enabled", "true" if payload.auto_idle_shutdown_enabled else "false")
+    if payload.auto_idle_shutdown_minutes is not None:
+        set_setting("auto_idle_shutdown_minutes", str(payload.auto_idle_shutdown_minutes))
+    if payload.auto_wake_enabled is not None:
+        set_setting("auto_wake_enabled", "true" if payload.auto_wake_enabled else "false")
+    if payload.auto_wake_via_local_pc is not None:
+        set_setting("auto_wake_via_local_pc", "true" if payload.auto_wake_via_local_pc else "false")
+    if payload.auto_wake_webhook_url is not None:
+        set_setting("auto_wake_webhook_url", payload.auto_wake_webhook_url.strip())
     return {"ok": True}
 
 
@@ -1480,6 +1701,8 @@ async def node_ws_endpoint(ws: WebSocket):
     node_id = int(node["id"])
     await ws.accept()
     await node_ws_registry.register(node_id, ws)
+    _NODE_LAST_ACTIVITY[node_id] = time.monotonic()
+    set_setting(f"node_sleep_{node_id}", "")
 
     new_status = "MAINTENANCE" if node["status"] == "MAINTENANCE" else "ONLINE"
     with db_session() as conn:
@@ -1939,6 +2162,9 @@ async def v1_chat_completions(request: Request, response: Response):
     target_type = key_pref if key_pref in ("local", "colab") else (req_pref if req_pref in ("local", "colab") else "auto")
 
     nodes = select_online_nodes(model_name=model_name, target_type=target_type)
+    # If caller requests Colab/auto and no Colab node is currently online, trigger auto-wake in background
+    if target_type in ("auto", "colab") and not any(str(n.get("node_type") or "colab") != "local" for n in nodes):
+        asyncio.create_task(_trigger_colab_auto_wake(reason=f"chat:{model_name}"))
     groq_cfg = _get_groq_config()
     if _should_route_llm_to_groq(groq_cfg, model_name, has_online_nodes=bool(nodes)):
         t0 = time.perf_counter()
@@ -2054,6 +2280,7 @@ async def v1_chat_completions(request: Request, response: Response):
 
     if is_stream:
         node = nodes[0]
+        _record_node_activity(node["id"])
         if node_ws_registry.is_online(int(node["id"])):
             t0 = time.perf_counter()
             try:
@@ -2140,6 +2367,7 @@ async def v1_chat_completions(request: Request, response: Response):
         t0 = time.perf_counter()
         try:
             if node_ws_registry.is_online(int(node["id"])):
+                _record_node_activity(node["id"])
                 data = await node_ws_registry.call(int(node["id"]), "chat_completions", body, timeout=120.0)
                 lat = (time.perf_counter() - t0) * 1000.0
                 usage = data.get("usage") if isinstance(data, dict) else {}
@@ -3026,7 +3254,10 @@ async def v1_audio_transcriptions(request: Request, response: Response):
             tier = 2
         return (tier, int(n.get("priority") or 99))
     ws_nodes.sort(key=_whisper_node_rank)
+    if ws_nodes:
+        _record_node_activity(ws_nodes[0]["id"])
     if not ws_nodes:
+        asyncio.create_task(_trigger_colab_auto_wake(reason="whisper_audio"))
         try:
             staged_path.unlink(missing_ok=True)
         except OSError:
@@ -3300,6 +3531,16 @@ async def admin_test_groq(
             c_body = c_resp.json() or {}
             reply = str((((c_body.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        _GROQ_LAST_RL.clear()
+        _GROQ_LAST_RL.update({
+            "limit_requests": c_resp.headers.get("x-ratelimit-limit-requests"),
+            "remaining_requests": c_resp.headers.get("x-ratelimit-remaining-requests"),
+            "limit_tokens": c_resp.headers.get("x-ratelimit-limit-tokens"),
+            "remaining_tokens": c_resp.headers.get("x-ratelimit-remaining-tokens"),
+            "reset_tokens": c_resp.headers.get("x-ratelimit-reset-tokens"),
+            "tested_at": now_str(),
+            "latency_ms": latency_ms,
+        })
         return {
             "ok": True,
             "models_count": len(all_models),
@@ -3308,11 +3549,86 @@ async def admin_test_groq(
             "model_tested": llm_model,
             "latency_ms": latency_ms,
             "reply": reply,
+            "rate_limits": dict(_GROQ_LAST_RL),
         }
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"เชื่อมต่อ Groq ไม่สำเร็จ: {exc}")
+
+
+class GroqConfigIn(BaseModel):
+    groq_enabled: Optional[bool] = None
+    groq_api_key: Optional[str] = Field(None, max_length=300)
+    groq_llm_model: Optional[str] = Field(None, max_length=120)
+    groq_whisper_model: Optional[str] = Field(None, max_length=120)
+    llm_provider: Optional[str] = Field(None, pattern="^(auto|groq|colab|local)$")
+    whisper_provider: Optional[str] = Field(None, pattern="^(auto|groq|colab)$")
+
+
+@app.get("/api/groq/status")
+def get_groq_status(_: dict[str, Any] = Depends(get_current_user)):
+    g = _get_groq_config()
+    today_start = now_dt().replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    req_today = 0
+    tok_today = 0
+    avg_lat = 0.0
+    try:
+        with db_session() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks,
+                       COALESCE(AVG(latency_ms), 0) AS lat
+                FROM request_logs
+                WHERE created_at >= ? AND LOWER(model_name) LIKE 'groq/%'
+                """,
+                (today_start,),
+            ).fetchone()
+            if row:
+                req_today = int(row["cnt"] or 0)
+                tok_today = int(row["toks"] or 0)
+                avg_lat = round(float(row["lat"] or 0.0), 1)
+    except Exception:
+        pass
+    return {
+        "enabled": g["enabled"],
+        "has_api_key": bool(g["api_key"]),
+        "api_key_masked": _mask_secret(g["api_key"]),
+        "llm_model": g["llm_model"],
+        "whisper_model": g["whisper_model"],
+        "llm_provider": g["llm_provider"],
+        "whisper_provider": g["whisper_provider"],
+        "requests_today": req_today,
+        "tokens_today": tok_today,
+        "avg_latency_ms": avg_lat,
+        "rate_limits": dict(_GROQ_LAST_RL),
+    }
+
+
+@app.post("/api/groq/config")
+def save_groq_config(payload: GroqConfigIn, _: dict[str, Any] = Depends(require_admin)):
+    if payload.groq_enabled is not None:
+        set_setting("groq_enabled", "1" if payload.groq_enabled else "0")
+    if payload.groq_api_key is not None and payload.groq_api_key.strip():
+        set_setting("groq_api_key", payload.groq_api_key.strip())
+    if payload.groq_llm_model is not None and payload.groq_llm_model.strip():
+        set_setting("groq_llm_model", payload.groq_llm_model.strip())
+    if payload.groq_whisper_model is not None and payload.groq_whisper_model.strip():
+        set_setting("groq_whisper_model", payload.groq_whisper_model.strip())
+    if payload.llm_provider is not None:
+        set_setting("llm_provider", payload.llm_provider.strip().lower())
+    if payload.whisper_provider is not None:
+        set_setting("whisper_provider", payload.whisper_provider.strip().lower())
+    return {"ok": True, **get_groq_status()}
+
+
+@app.post("/api/groq/test")
+async def test_groq_from_fleet(
+    payload: Optional[TestGroqIn] = Body(default=None),
+    user: dict[str, Any] = Depends(require_admin),
+):
+    return await admin_test_groq(payload, user)
 
 
 @app.post("/api/admin/test-webhook")
