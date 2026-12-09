@@ -85,14 +85,14 @@ html, body {
   width: 100%;
   min-height: 100%;
   overflow-x: clip;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "IBM Plex Sans Thai", sans-serif;
+  font-family: 'Prompt', -apple-system, BlinkMacSystemFont, sans-serif;
   background-color: var(--bg);
   color: var(--text);
   -webkit-font-smoothing: antialiased;
 }
 
 button, input, select, textarea {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "IBM Plex Sans Thai", sans-serif;
+  font-family: 'Prompt', -apple-system, BlinkMacSystemFont, sans-serif;
   color: var(--text);
 }
 

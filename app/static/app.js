@@ -1,3 +1,7 @@
+if (window.Chart?.defaults?.font) {
+  window.Chart.defaults.font.family = "'Prompt', -apple-system, BlinkMacSystemFont, sans-serif";
+}
+
 const state = {
   user: null,
   currentPage: 'dashboard',
