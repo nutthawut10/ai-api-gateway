@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -448,6 +448,17 @@
                   <span>โหมดสร้างรูปภาพ (Google AI · <code>gemini-2.5-flash-image</code>)</span>
                   <button type="button" class="btn btn-ghost btn-xs" onclick="toggleChatImageMode(false)">สลับกลับแชท</button>
                 </div>
+                <div id="chat-video-mode-bar" class="chat-image-mode-bar hidden">
+                  <div class="row-gap" style="flex-wrap:wrap;">
+                    <span>โหมดสร้างวีดีโอโฆษณา (<code>colab-video-ads</code> · Wan2.1)</span>
+                    <select id="chat-video-aspect" class="input-sm" style="padding:2px 8px;font-size:12px;">
+                      <option value="9:16">9:16 (TikTok/Reels)</option>
+                      <option value="16:9" selected>16:9 (YouTube/Banner)</option>
+                      <option value="1:1">1:1 (Feed Ads)</option>
+                    </select>
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-xs" onclick="toggleChatVideoMode(false)">สลับกลับแชท</button>
+                </div>
                 <div class="chat-composer modern-composer">
                   <input type="file" id="chat-ocr-file" accept="image/*,.pdf" class="hidden" onchange="handleChatOcrAttach(this)" />
                   <button class="icon-btn composer-attach" onclick="$('chat-ocr-file').click()" title="แนบรูป/PDF เพื่อสกัด OCR" aria-label="แนบไฟล์ OCR">
@@ -456,12 +467,15 @@
                   <button class="icon-btn composer-attach" id="chat-img-btn" onclick="toggleChatImageMode()" title="สร้างรูปภาพด้วย AI (หรือพิมพ์ /image ...)" aria-label="สร้างรูปภาพ">
                     <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>
                   </button>
-                  <textarea id="chat-input" class="chat-input" rows="1" placeholder="ถามอะไรก็ได้ หรือพิมพ์ /image เพื่อสร้างรูป... (Enter ส่ง)" oninput="autoGrowChatInput(this)" onkeydown="onChatInputKeydown(event)"></textarea>
+                  <button class="icon-btn composer-attach" id="chat-vid-btn" onclick="toggleChatVideoMode()" title="สร้างวีดีโอโฆษณาด้วย Colab (หรือพิมพ์ /video ...)" aria-label="สร้างวีดีโอโฆษณา">
+                    <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m16 10 6-4v12l-6-4z"/></svg>
+                  </button>
+                  <textarea id="chat-input" class="chat-input" rows="1" placeholder="ถามอะไรก็ได้, /image สร้างรูป หรือ /video สร้างวีดีโอโฆษณา..." oninput="autoGrowChatInput(this)" onkeydown="onChatInputKeydown(event)"></textarea>
                   <button class="chat-send-circle" id="chat-send-btn" onclick="sendChatMessage()" aria-label="ส่งข้อความ" title="ส่งข้อความ">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
                   </button>
                 </div>
-                <div class="chat-composer-foot muted small tabular" id="chat-status-foot">รองรับตาราง · กราฟ Chart.js · แผนภาพ Mermaid · สร้างรูป (/image)</div>
+                <div class="chat-composer-foot muted small tabular" id="chat-status-foot">รองรับตาราง · กราฟ Chart.js · แผนภาพ Mermaid · รูปภาพ (/image) · วีดีโอโฆษณา (/video)</div>
               </div>
             </div>
           </div>
@@ -759,6 +773,6 @@ print(res.choices[0].message.content)</code></pre>
     </div>
   </div>
 
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

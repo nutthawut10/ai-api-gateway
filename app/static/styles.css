@@ -1700,3 +1700,7 @@ input:focus, select:focus, textarea:focus {
   .md-chart-canvas-box { height: 220px; }
   .chat-gen-img-wrap { max-width: 100%; }
 }
+#chat-vid-btn.is-active {
+  background: var(--text-1); color: var(--bg-card, #fff); border-radius: 8px;
+}
+.chat-gen-vid-wrap { max-width: 520px; }

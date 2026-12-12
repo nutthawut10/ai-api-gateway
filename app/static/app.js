@@ -2186,14 +2186,33 @@ async function hydrateChatVisuals() {
 
 function toggleChatImageMode(force) {
   state.chatImageMode = typeof force === 'boolean' ? force : !state.chatImageMode;
+  if (state.chatImageMode) toggleChatVideoMode(false);
   $('chat-image-mode-bar')?.classList.toggle('hidden', !state.chatImageMode);
   $('chat-img-btn')?.classList.toggle('is-active', Boolean(state.chatImageMode));
   const inp = $('chat-input');
   if (inp) {
     inp.placeholder = state.chatImageMode
       ? 'อธิบายรูปภาพที่ต้องการสร้าง... (เช่น ไอคอน AI สไตล์มินิมอลโทนสีขาวดำ)'
-      : 'ถามอะไรก็ได้ หรือพิมพ์ /image เพื่อสร้างรูป... (Enter ส่ง)';
+      : 'ถามอะไรก็ได้, /image สร้างรูป หรือ /video สร้างวีดีโอโฆษณา...';
     if (state.chatImageMode) inp.focus();
+  }
+}
+
+function toggleChatVideoMode(force) {
+  state.chatVideoMode = typeof force === 'boolean' ? force : !state.chatVideoMode;
+  if (state.chatVideoMode && state.chatImageMode) {
+    state.chatImageMode = false;
+    $('chat-image-mode-bar')?.classList.add('hidden');
+    $('chat-img-btn')?.classList.remove('is-active');
+  }
+  $('chat-video-mode-bar')?.classList.toggle('hidden', !state.chatVideoMode);
+  $('chat-vid-btn')?.classList.toggle('is-active', Boolean(state.chatVideoMode));
+  const inp = $('chat-input');
+  if (inp) {
+    inp.placeholder = state.chatVideoMode
+      ? 'อธิบายไอเดียวีดีโอโฆษณา... (AI จะแต่ง Prompt ภาษาอังกฤษให้ก่อนส่งไป Colab Wan2.1)'
+      : 'ถามอะไรก็ได้, /image สร้างรูป หรือ /video สร้างวีดีโอโฆษณา...';
+    if (state.chatVideoMode) inp.focus();
   }
 }
 
@@ -2243,12 +2262,15 @@ function renderChatStream() {
     const imgHtml = m.image_url
       ? `<div class="chat-gen-img-wrap"><img src="${m.image_url}" alt="Generated image" class="chat-gen-img" /><div class="chat-gen-img-foot"><a href="${m.image_url}" download="ai-image-${idx}.png" class="btn btn-ghost btn-pill btn-xs">ดาวน์โหลดรูป PNG</a></div></div>`
       : '';
+    const vidHtml = m.video_url
+      ? `<div class="chat-gen-img-wrap chat-gen-vid-wrap"><video src="${esc(m.video_url)}" controls playsinline loop muted class="chat-gen-img"></video><div class="chat-gen-img-foot"><a href="${esc(m.video_url)}" download="ai-ad-${idx}.mp4" class="btn btn-ghost btn-pill btn-xs">ดาวน์โหลด MP4</a></div></div>`
+      : '';
     return `
       <div class="chat-msg assistant modern-msg">
         <div class="chat-msg-row">
           <div class="chat-ai-avatar" aria-hidden="true">AI</div>
           <div class="chat-msg-col">
-            <div class="chat-msg-body">${m.content ? renderMarkdown(m.content) : ''}${imgHtml}</div>
+            <div class="chat-msg-body">${m.content ? renderMarkdown(m.content) : ''}${imgHtml}${vidHtml}</div>
             <div class="chat-msg-foot">
               <span class="mono tabular">${esc(m.meta || '')}</span>
               ${m.content ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="copyChatMessage(${idx})">คัดลอก</button>` : ''}
@@ -2312,6 +2334,37 @@ async function sendChatMessage(overridePrompt = null) {
   state.chatSending = true;
   if ($('chat-send-btn')) $('chat-send-btn').disabled = true;
   renderChatStream();
+
+  // Video ad generation via /video command or Video Mode toggle
+  const vidCmdMatch = prompt.match(/^\/(video|vid|ad)\s+([\s\S]+)$/i);
+  if (vidCmdMatch || state.chatVideoMode) {
+    const vidPrompt = vidCmdMatch ? vidCmdMatch[2].trim() : prompt;
+    const aspectRatio = $('chat-video-aspect')?.value || '16:9';
+    if ($('chat-status-foot')) $('chat-status-foot').textContent = `กำลังสร้างวีดีโอโฆษณา (${aspectRatio}) บน colab-video-ads... อาจใช้เวลา 1–3 นาที`;
+    try {
+      const res = await api('/api/chat/video', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: vidPrompt, aspect_ratio: aspectRatio, enhance_prompt: true }),
+      });
+      const meta = `${res.node_name} · ${res.model} · ${res.duration_s || '-'}s · ${Math.round((res.latency_ms || 0) / 1000)}s`;
+      const caption = res.enhanced_prompt && res.enhanced_prompt !== vidPrompt
+        ? `**Prompt โฆษณาที่ปรับแต่งให้:**\n> ${res.enhanced_prompt}`
+        : '';
+      thread.messages.push({ role: 'assistant', content: caption, video_url: res.video_url, meta });
+      saveChatThreads();
+      if ($('chat-status-foot')) $('chat-status-foot').textContent = `สร้างวีดีโอสำเร็จ • ${meta}`;
+    } catch (err) {
+      thread.messages.push({ role: 'assistant', content: `สร้างวีดีโอไม่สำเร็จ: ${err.message}`, meta: 'error' });
+      if ($('chat-status-foot')) $('chat-status-foot').textContent = `ผิดพลาด: ${err.message}`;
+      toast(err.message, 'error');
+    } finally {
+      state.chatSending = false;
+      if ($('chat-send-btn')) $('chat-send-btn').disabled = false;
+      renderChatStream();
+      inp?.focus();
+    }
+    return;
+  }
 
   // Image generation via /image command or Image Mode toggle
   const imgCmdMatch = prompt.match(/^\/(image|img)\s+([\s\S]+)$/i);

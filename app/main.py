@@ -1653,6 +1653,13 @@ def download_colab_notebook(node_id: int, request: Request, _: dict[str, Any] = 
         raise HTTPException(status_code=404, detail="ไม่พบ Node ที่ระบุ")
     node = dict(row)
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(node["node_name"])).strip("-") or f"node-{node_id}"
+    custom_nb = Path(__file__).resolve().parent.parent / "data" / f"{safe_name}.ipynb"
+    if custom_nb.exists():
+        return Response(
+            content=custom_nb.read_text(encoding="utf-8"),
+            media_type="application/x-ipynb+json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}.ipynb"'},
+        )
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or "ai.nutthawut.dev"
     scheme = "wss" if (request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https") else "ws"
     ws_url = f"{scheme}://{host}/internal/nodes/ws" if "nutthawut.dev" in host else "wss://ai.nutthawut.dev/internal/nodes/ws"
@@ -4155,6 +4162,145 @@ async def generate_chat_image(payload: ChatImageIn, request: Request, user: dict
         client_ip=get_client_ip(request),
     )
     return {"ok": True, "model": model, "text": text_out.strip(), "image_url": img_url, "latency_ms": lat}
+
+
+VIDEO_DIR = Path(__file__).resolve().parent.parent / "data" / "generated_videos"
+VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+
+
+class ChatVideoIn(BaseModel):
+    prompt: str = Field(..., min_length=2, max_length=2000)
+    aspect_ratio: str = Field(default="16:9", pattern="^(16:9|9:16|1:1)$")
+    num_frames: int = Field(default=33, ge=17, le=81)
+    num_steps: int = Field(default=24, ge=12, le=40)
+    enhance_prompt: bool = True
+    negative_prompt: str = Field(default="", max_length=500)
+
+
+@app.get("/api/media/videos/{filename}")
+def serve_generated_video(filename: str):
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "", filename)
+    if not safe.endswith(".mp4"):
+        raise HTTPException(status_code=404, detail="Not found")
+    fpath = (VIDEO_DIR / safe).resolve()
+    if not fpath.exists() or fpath.parent != VIDEO_DIR.resolve():
+        raise HTTPException(status_code=404, detail="Video not found")
+    return FileResponse(str(fpath), media_type="video/mp4")
+
+
+async def _enhance_video_ad_prompt(raw_prompt: str) -> str:
+    """Turn a short Thai/English ad idea into a rich cinematic English prompt for Wan2.1."""
+    sys_msg = (
+        "You are an expert commercial video director. Rewrite the user's ad idea into ONE concise, vivid "
+        "English text-to-video prompt (max 90 words) describing subject, motion, camera movement, lighting, "
+        "mood, and cinematic commercial quality. Output ONLY the prompt text with no quotes or explanation."
+    )
+    groq_cfg = _get_groq_config()
+    if groq_cfg["enabled"] and groq_cfg["api_key"]:
+        try:
+            sc, data, _ = await _call_groq_chat(
+                {"model": groq_cfg["llm_model"], "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": raw_prompt}], "temperature": 0.6, "max_tokens": 200},
+                groq_key=groq_cfg["api_key"],
+                default_model=groq_cfg["llm_model"],
+                force_model_map=True,
+            )
+            if sc < 400:
+                txt = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+    gem_cfg = _get_gemini_config()
+    if gem_cfg["enabled"] and gem_cfg["api_key"]:
+        try:
+            sc, data, _ = await _call_gemini_chat(
+                {"model": gem_cfg["llm_model"], "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": raw_prompt}], "temperature": 0.6},
+                gem_cfg["api_key"], gem_cfg["llm_model"],
+            )
+            if sc < 400:
+                txt = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+    return raw_prompt
+
+
+@app.post("/api/chat/video")
+async def generate_chat_video(payload: ChatVideoIn, request: Request, user: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM colab_nodes WHERE COALESCE(node_type,'colab')!='local' ORDER BY priority ASC, id ASC"
+        ).fetchall()]
+    video_nodes = [
+        r for r in rows
+        if "video" in str(r.get("node_name") or "").lower()
+        or any(k in str(r.get("supported_models") or "").lower() for k in ("wan", "ltx", "video"))
+    ]
+    target_node = next((r for r in video_nodes if node_ws_registry.is_online(int(r["id"]))), None)
+    if not target_node:
+        offline_target = video_nodes[0] if video_nodes else None
+        if offline_target and str(offline_target.get("colab_notebook_url") or "").strip():
+            asyncio.create_task(_trigger_colab_auto_wake(reason="video_gen", target_node_id=int(offline_target["id"])))
+        name = offline_target["node_name"] if offline_target else "colab-video-ads"
+        raise HTTPException(
+            status_code=503,
+            detail=f"เครื่องสร้างวีดีโอ '{name}' ยังออฟไลน์อยู่ — กรุณาเปิดไฟล์ colab-video-ads.ipynb ใน Google Colab (L4/T4) แล้วกด Run all (ดาวน์โหลดได้จากเมนู Compute & Providers → {name} → .ipynb)",
+        )
+
+    nid = int(target_node["id"])
+    raw_prompt = payload.prompt.strip()
+    final_prompt = await _enhance_video_ad_prompt(raw_prompt) if payload.enhance_prompt else raw_prompt
+    t0 = time.perf_counter()
+    try:
+        res = await node_ws_registry.call(
+            nid,
+            "generate_video",
+            {
+                "prompt": final_prompt,
+                "aspect_ratio": payload.aspect_ratio,
+                "num_frames": payload.num_frames,
+                "num_steps": payload.num_steps,
+                "negative_prompt": payload.negative_prompt,
+            },
+            timeout=360.0,
+        )
+    except Exception as exc:
+        log_gateway_request(
+            api_key_id=None, user_id=user["id"], node_id=nid,
+            endpoint="/api/chat/video", model_name="wan2.1-t2v-1.3b", status_code=502,
+            latency_ms=(time.perf_counter() - t0) * 1000.0, request_preview=raw_prompt[:500],
+            error_message=str(exc)[:500], client_ip=get_client_ip(request),
+        )
+        raise HTTPException(status_code=502, detail=f"สร้างวีดีโอไม่สำเร็จ: {exc}")
+
+    b64 = str((res or {}).get("video_base64") or "")
+    if not b64:
+        raise HTTPException(status_code=502, detail="เครื่อง Colab ไม่ได้ส่งไฟล์วีดีโอกลับมา")
+    fname = f"ad_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+    out_path = VIDEO_DIR / fname
+    out_path.write_bytes(base64.b64decode(b64))
+    video_url = f"/api/media/videos/{fname}"
+    lat = round((time.perf_counter() - t0) * 1000.0, 1)
+    log_gateway_request(
+        api_key_id=None, user_id=user["id"], node_id=nid,
+        endpoint="/api/chat/video", model_name=str((res or {}).get("model") or "wan2.1-t2v-1.3b"),
+        status_code=200, latency_ms=lat, request_preview=raw_prompt[:500],
+        response_preview=f"{video_url} ({(res or {}).get('duration_s')}s)",
+        client_ip=get_client_ip(request),
+    )
+    return {
+        "ok": True,
+        "node_name": target_node["node_name"],
+        "model": str((res or {}).get("model") or "wan2.1-t2v-1.3b"),
+        "video_url": video_url,
+        "enhanced_prompt": final_prompt,
+        "aspect_ratio": payload.aspect_ratio,
+        "duration_s": (res or {}).get("duration_s"),
+        "width": (res or {}).get("width"),
+        "height": (res or {}).get("height"),
+        "latency_ms": lat,
+    }
 
 
 # ==================== Static SPA Frontend ====================
