@@ -111,22 +111,31 @@ async def _sleep_colab_node(node: dict[str, Any], reason: str = "idle_timeout") 
     with db_session() as conn:
         conn.execute("UPDATE colab_nodes SET status='OFFLINE' WHERE id=?", (nid,))
     set_setting(f"node_sleep_{nid}", json.dumps({"reason": reason, "at": now_str()}, ensure_ascii=False))
+    set_setting(f"node_wake_status_{nid}", "")
+    set_setting(f"node_wake_detail_{nid}", "")
+    stopped_remote = False
     if ws_online:
         try:
             if str(node.get("node_type") or "colab") != "local":
-                await node_ws_registry.call(nid, "exec_cmd", {"command": "nohup sh -c 'sleep 1; kill -9 1' >/dev/null 2>&1 &"}, timeout=6.0)
-        except Exception:
-            pass
+                await node_ws_registry.call(
+                    nid,
+                    "exec_cmd",
+                    {"command": "nohup sh -c 'sleep 1; pkill -f \"ollama serve\" 2>/dev/null || true; pkill -9 -f \"ipykernel_launcher\" 2>/dev/null || true' >/dev/null 2>&1 &"},
+                    timeout=6.0,
+                )
+                stopped_remote = True
+        except Exception as e:
+            logger.warning("Colab sleep exec_cmd error for node %s: %s", nid, e)
         try:
-            await node_ws_registry.unregister(nid)
-        except Exception:
-            pass
+            await node_ws_registry.disconnect(nid)
+        except Exception as e:
+            logger.warning("Colab disconnect error for node %s: %s", nid, e)
     await send_alert_webhook(
         title=f"Colab Auto-Sleep: {node['node_name']}",
-        message=f"สั่งพัก/ปิดเครื่อง `{node['node_name']}` อัตโนมัติ ({reason}) เพื่อประหยัดโควต้า GPU",
+        message=f"สั่งพัก/ปิดเครื่อง `{node['node_name']}` ({reason}) — {'ตัดการเชื่อมต่อและหยุด Colab แล้ว' if stopped_remote else 'เปลี่ยนสถานะเป็นพักเครื่องแล้ว'}",
         severity="info",
     )
-    return {"ok": True, "node_id": nid, "status": "SLEEPING", "reason": reason}
+    return {"ok": True, "node_id": nid, "status": "SLEEPING", "reason": reason, "stopped_remote": stopped_remote}
 
 
 async def _trigger_colab_auto_wake(reason: str = "api_request", target_node_id: Optional[int] = None, force: bool = False) -> dict[str, Any]:
@@ -1383,6 +1392,7 @@ async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, An
         return {"ok": True, "action": "stop", "status": "MAINTENANCE", "message": f"หยุดรับงานบน {node['node_name']} แล้ว (ระบบจะสลับไปใช้ Backup อัตโนมัติ)"}
 
     if payload.action == "start":
+        set_setting(f"node_sleep_{node_id}", "")
         new_status = "ONLINE" if ws_online else "OFFLINE"
         with db_session() as conn:
             conn.execute("UPDATE colab_nodes SET status=? WHERE id=?", (new_status, node_id))
@@ -1405,9 +1415,14 @@ async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, An
 
     if payload.action == "sleep":
         res = await _sleep_colab_node(node, reason="manual_sleep")
-        return {**res, "action": "sleep", "message": f"พัก/ปิดเครื่อง {node['node_name']} แล้ว (รอปลุกอัตโนมัติเมื่อมีการใช้งาน)"}
+        return {
+            **res,
+            "action": "sleep",
+            "message": f"พัก/ปิดเครื่อง {node['node_name']} แล้ว" + (" (หยุด Colab & ตัดการเชื่อมต่อแล้ว)" if res.get("stopped_remote") else " (รอปลุกอัตโนมัติเมื่อมีการใช้งาน)"),
+        }
 
     if payload.action == "wake":
+        set_setting(f"node_sleep_{node_id}", "")
         res = await _trigger_colab_auto_wake(reason="manual_wake", target_node_id=node_id, force=True)
         return {
             "ok": bool(res.get("triggered")),
