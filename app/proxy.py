@@ -38,12 +38,20 @@ def generate_colab_notebook_json(
     ]
 
     cell2_code = [
-        "# Cell 2: Install Ollama + WebSocket Worker dependencies & pull default model\n",
-        "!curl -fsSL https://ollama.com/install.sh | sh\n",
+        "# Cell 2: Install system deps (zstd/pciutils) + Ollama + Worker deps & pull default model\n",
+        "!apt-get -qq update -y && apt-get -qq install -y zstd pciutils\n",
+        "!command -v ollama >/dev/null 2>&1 || curl -fsSL https://ollama.com/install.sh | sh\n",
         "!pip -q install websockets httpx\n",
-        "import subprocess, time\n",
+        "import shutil, subprocess, time, urllib.request\n",
+        "if not shutil.which('ollama'):\n",
+        "    raise RuntimeError('Ollama installation failed — check apt/curl output above')\n",
         "subprocess.Popen(['ollama', 'serve'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n",
-        "time.sleep(3)\n",
+        "for _ in range(30):\n",
+        "    try:\n",
+        "        urllib.request.urlopen('http://127.0.0.1:11434/api/tags', timeout=2)\n",
+        "        break\n",
+        "    except Exception:\n",
+        "        time.sleep(1)\n",
         f"!ollama pull {default_model}\n",
         "!ollama list\n",
     ]
