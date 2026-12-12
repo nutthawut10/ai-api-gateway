@@ -32,7 +32,7 @@ const ICONS = {
 const PAGE_TITLES = {
   dashboard: 'Monitor Dashboard',
   chat: 'AI Chatbot',
-  nodes: 'Colab & Local LLM',
+  nodes: 'Compute & Providers',
   keys: 'API Keys & Quota',
   settings: 'Settings & Admin',
 };
@@ -104,23 +104,23 @@ function formatUptime(sec) {
 function getThemePalette() {
   const isLight = (document.documentElement.getAttribute('data-theme') || 'dark') === 'light';
   return {
-    text: isLight ? '#6C6C70' : '#AEAEB2',
-    grid: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.08)',
-    tooltipBg: isLight ? 'rgba(255,255,255,0.96)' : 'rgba(28,28,30,0.95)',
-    tooltipText: isLight ? '#1C1C1E' : '#F5F5F7',
-    blue: isLight ? '#007AFF' : '#0A84FF',
-    green: isLight ? '#34C759' : '#30D158',
-    amber: isLight ? '#FF9500' : '#FF9F0A',
-    red: isLight ? '#FF3B30' : '#FF453A',
-    purple: isLight ? '#AF52DE' : '#BF5AF2',
-    blueFill: isLight ? 'rgba(0,122,255,0.14)' : 'rgba(10,132,255,0.18)',
+    text: isLight ? '#77746E' : '#8C8A85',
+    grid: isLight ? 'rgba(31,30,28,0.06)' : 'rgba(255,255,255,0.06)',
+    tooltipBg: isLight ? '#1F1E1C' : '#ECEBE8',
+    tooltipText: isLight ? '#F6F5F2' : '#121212',
+    blue: isLight ? '#3E5C82' : '#8EA6C6',
+    green: isLight ? '#3F7A58' : '#7FB596',
+    amber: isLight ? '#9A6A22' : '#D2A866',
+    red: isLight ? '#A8453E' : '#D9837C',
+    purple: isLight ? '#6B5B95' : '#A99BC9',
+    blueFill: isLight ? 'rgba(62,92,130,0.10)' : 'rgba(142,166,198,0.12)',
   };
 }
 
 function applyThemeUI(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   const meta = $('meta-theme-color');
-  if (meta) meta.setAttribute('content', theme === 'dark' ? '#000000' : '#F2F2F7');
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#121212' : '#F6F5F2');
   const ico = theme === 'dark' ? ICONS.sun : ICONS.moon;
   ['theme-toggle-btn', 'auth-theme-toggle'].forEach(id => {
     const b = $(id);
@@ -587,7 +587,7 @@ function renderDashboardCharts(d) {
       labels,
       datasets: [
         { label: 'Requests', data: reqs, borderColor: p.blue, backgroundColor: p.blueFill, borderWidth: 2, fill: true, tension: 0.35, pointRadius: 2.5 },
-        { label: 'Errors', data: errs, borderColor: p.red, backgroundColor: 'rgba(255,69,58,0.12)', borderWidth: 1.8, fill: false, tension: 0.35, pointRadius: 2 },
+        { label: 'Errors', data: errs, borderColor: p.red, backgroundColor: 'rgba(168,69,62,0.10)', borderWidth: 1.8, fill: false, tension: 0.35, pointRadius: 2 },
       ],
     },
     options: {
@@ -684,22 +684,24 @@ async function inspectLogDrawer(id) {
 async function loadNodesPage() {
   const wrap = $('nodes-page-grid');
   try {
-    const [res, tokRes, policyRes, groqRes] = await Promise.all([
+    const [res, tokRes, policyRes, groqRes, gemRes] = await Promise.all([
       api('/api/nodes'),
       api('/api/tokens/monitor').catch(() => null),
       api('/api/nodes/fleet-policy').catch(() => null),
       api('/api/groq/status').catch(() => null),
+      api('/api/gemini/status').catch(() => null),
     ]);
     state.nodes = res.nodes || [];
     state.fleetPolicy = policyRes || {};
     state.groqStatus = groqRes || {};
+    state.geminiStatus = gemRes || {};
     const tokenUsageMap = {};
     if (tokRes) {
       [...(tokRes.local?.nodes || []), ...(tokRes.colab?.nodes || [])].forEach(x => { tokenUsageMap[x.id] = x.used_today || 0; });
     }
     const isAdmin = state.user?.role === 'admin';
 
-    // 1. Compact 4-pill Stat Strip
+    // 1. Summary strip (one quiet bordered row)
     const fleetEl = $('nodes-fleet-summary');
     if (fleetEl) {
       const colabNodes = state.nodes.filter(x => x.node_type !== 'local');
@@ -707,24 +709,26 @@ async function loadNodesPage() {
       const onlineColab = colabNodes.filter(x => x.status === 'ONLINE').length;
       const sleepingColab = colabNodes.filter(x => x.is_sleeping).length;
       const onlineLocal = localNodes.filter(x => x.status === 'ONLINE').length;
-      const totalVramGb = (state.nodes.reduce((a, x) => a + (x.status === 'ONLINE' ? Number(x.vram_total_mb || 0) : 0), 0) / 1024).toFixed(1);
-      const groqOn = groqRes && groqRes.enabled && groqRes.has_api_key;
+      const groqOn = Boolean(groqRes && groqRes.enabled && groqRes.has_api_key);
+      const gemOn = Boolean(gemRes && gemRes.enabled && gemRes.has_api_key);
+      const cloudReqs = Number(groqRes?.requests_today || 0) + Number(gemRes?.requests_today || 0);
+      const dot = (on) => `<span class="status-dot ${on ? 'ok' : 'err'}"></span>`;
       fleetEl.innerHTML = `
-        <div class="bento-card glass fleet-stat-pill">
+        <div class="fleet-stat-pill">
+          <div><div class="kpi-label">Cloud providers</div><div class="kpi-val tabular">${(groqOn ? 1 : 0) + (gemOn ? 1 : 0)} / 2</div></div>
+          <div class="kpi-sub" style="display:flex;gap:.6rem;align-items:center;">${dot(groqOn)} Groq ${dot(gemOn)} Google</div>
+        </div>
+        <div class="fleet-stat-pill">
           <div><div class="kpi-label">Colab GPU</div><div class="kpi-val tabular">${onlineColab} / ${colabNodes.length}</div></div>
-          <div class="kpi-sub">${sleepingColab ? `${sleepingColab} พักเครื่อง` : (onlineColab ? 'กำลังทำงาน' : 'พร้อมปลุก')}</div>
+          <div class="kpi-sub">${onlineColab ? 'ทำงานอยู่' : sleepingColab ? 'พักเครื่อง' : 'ออฟไลน์'}</div>
         </div>
-        <div class="bento-card glass fleet-stat-pill">
-          <div><div class="kpi-label">Local Backup</div><div class="kpi-val tabular">${onlineLocal} / ${localNodes.length}</div></div>
-          <div class="kpi-sub">WS Auto-Failover</div>
+        <div class="fleet-stat-pill">
+          <div><div class="kpi-label">Local PC</div><div class="kpi-val tabular">${onlineLocal} / ${localNodes.length}</div></div>
+          <div class="kpi-sub">สำรอง</div>
         </div>
-        <div class="bento-card glass fleet-stat-pill">
-          <div><div class="kpi-label">Groq Cloud LPU</div><div class="kpi-val" style="color:${groqOn ? 'var(--ios-green)' : 'var(--ios-orange)'}">${groqOn ? 'ONLINE' : 'OFF'}</div></div>
-          <div class="kpi-sub tabular">${Number(groqRes?.requests_today || 0).toLocaleString()} reqs วันนี้</div>
-        </div>
-        <div class="bento-card glass fleet-stat-pill">
-          <div><div class="kpi-label">Active VRAM/RAM</div><div class="kpi-val tabular">${totalVramGb} GB</div></div>
-          <div class="kpi-sub">${policyRes?.auto_idle_shutdown_enabled ? `Idle ปิด ${policyRes.auto_idle_shutdown_minutes || 20}น.` : 'Idle Shutdown ปิด'}</div>
+        <div class="fleet-stat-pill">
+          <div><div class="kpi-label">Cloud requests วันนี้</div><div class="kpi-val tabular">${cloudReqs.toLocaleString()}</div></div>
+          <div class="kpi-sub">Groq + Google</div>
         </div>
       `;
     }
@@ -740,10 +744,14 @@ async function loadNodesPage() {
       fb.innerHTML = `
         <div class="fleet-policy-row">
           <div class="route-chain">
-            <span class="muted small" style="font-weight:600;">Auto-Route:</span>
+            <span class="muted small" style="font-weight:500;">ลำดับเครื่อง</span>
             ${chainHtml}
           </div>
           <div class="fleet-policy-controls">
+            <label class="small muted" for="fg-route">ผู้ให้บริการหลัก</label>
+            <select id="fg-route" class="input-sm" ${!isAdmin ? 'disabled' : ''} onchange="saveRoutingProvider()" title="คำขอแชทจะส่งไปที่นี่ก่อน และสลับอัตโนมัติเมื่อล้มเหลว">
+              ${[['groq', 'Groq → Google → เครื่องเรา'], ['gemini', 'Google → Groq → เครื่องเรา'], ['auto', 'เครื่องเราก่อน → Cloud'], ['colab', 'Colab GPU ก่อน'], ['local', 'Local PC ก่อน']].map(([v, l]) => `<option value="${v}" ${(groqRes?.llm_provider || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}
+            </select>
             <label class="ios-switch-wrap" title="สลับเครื่องสำรองอัตโนมัติเมื่อเครื่องหลักไม่พร้อม">
               <input type="checkbox" class="ios-switch-input" id="fp-autofailover" ${policyRes.auto_failover_enabled ? 'checked' : ''} ${!isAdmin ? 'disabled' : ''} onchange="saveFleetPolicy()" />
               <span class="ios-switch"></span>
@@ -773,62 +781,66 @@ async function loadNodesPage() {
       `;
     }
 
-    // 3. Compact Groq Cloud LPU Manager Card
+    // 3. Cloud provider cards: Groq + Google AI side by side
     const gp = $('nodes-groq-panel');
     if (gp) {
       const g = groqRes || {};
+      const gm = gemRes || {};
       const rl = g.rate_limits || {};
-      const rlPill = rl.limit_tokens
-        ? `<span class="badge badge-info mono">TPM: ${Number(rl.remaining_tokens || 0).toLocaleString()}/${Number(rl.limit_tokens).toLocaleString()}</span>`
-        : '';
       const groqOn = Boolean(g.enabled && g.has_api_key);
+      const gemOn = Boolean(gm.enabled && gm.has_api_key);
+      const stateBadge = (on, hasKey) => `<span class="badge ${on ? 'badge-success' : 'badge-muted'}">${on ? 'พร้อมใช้งาน' : (hasKey ? 'ปิดอยู่' : 'ยังไม่มี Key')}</span>`;
+      const dis = !isAdmin ? 'disabled' : '';
+      const opt = (list, cur) => [...new Set([cur, ...list].filter(Boolean))].map(m => `<option value="${esc(m)}" ${m === cur ? 'selected' : ''}>${esc(m)}</option>`).join('');
       gp.innerHTML = `
-        <div class="groq-head">
-          <div class="row-gap">
-            <strong style="font-size:0.95rem;">Groq Cloud LPU Engine</strong>
-            <span class="badge ${groqOn ? 'badge-success' : 'badge-warn'}">${groqOn ? 'READY' : (g.has_api_key ? 'PAUSED' : 'NO KEY')}</span>
-            <span class="badge badge-muted mono">${esc(g.api_key_masked || 'ยังไม่ตั้งค่า Key')}</span>
-            ${rlPill}
-            <span class="muted small tabular">วันนี้: ${Number(g.requests_today || 0).toLocaleString()} reqs · ${Number(g.tokens_today || 0).toLocaleString()} tok</span>
+        <div class="bento-card glass provider-card">
+          <div class="provider-head">
+            <div class="provider-title">
+              <div class="provider-logo">GQ</div>
+              <div><div class="provider-name">Groq</div><div class="provider-sub">LPU inference · LLM + Whisper</div></div>
+            </div>
+            ${stateBadge(groqOn, g.has_api_key)}
           </div>
-          <div class="row-gap">
-            <label class="ios-switch-wrap">
-              <input type="checkbox" class="ios-switch-input" id="fg-enabled" ${g.enabled !== false ? 'checked' : ''} ${!isAdmin ? 'disabled' : ''} />
-              <span class="ios-switch"></span>
-              <span class="ios-switch-label">เปิดใช้ Groq</span>
-            </label>
-            ${isAdmin ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="testFleetGroq()">ทดสอบ &amp; ดึงโมเดล</button>` : ''}
-            ${isAdmin ? `<button class="btn btn-primary btn-pill btn-xs" onclick="saveFleetGroq()">บันทึก Groq</button>` : ''}
+          <div class="provider-meta">
+            <div><div class="m-label">คำขอวันนี้</div><div class="m-val">${Number(g.requests_today || 0).toLocaleString()}</div></div>
+            <div><div class="m-label">เวลาตอบเฉลี่ย</div><div class="m-val">${g.avg_latency_ms ? Math.round(g.avg_latency_ms) + ' ms' : '–'}</div></div>
+            <div><div class="m-label">TPM คงเหลือ</div><div class="m-val">${rl.limit_tokens ? `${Number(rl.remaining_tokens || 0).toLocaleString()}` : '–'}</div></div>
           </div>
-        </div>
-        <div class="groq-grid">
-          <div class="groq-field">
-            <label>Groq API Key (ใส่เฉพาะเมื่อต้องการเปลี่ยน)</label>
-            <input type="password" id="fg-key" class="input-sm mono" placeholder="${esc(g.api_key_masked || 'gsk_...')}" ${!isAdmin ? 'disabled' : ''} />
+          <div class="provider-fields">
+            <div class="groq-field full"><label>API Key</label><input type="password" id="fg-key" class="input-sm mono" placeholder="${esc(g.api_key_masked || 'gsk_…')}" ${dis} /></div>
+            <div class="groq-field"><label>LLM model</label><select id="fg-llm" class="input-sm mono" ${dis}>${opt(['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3-32b', 'llama-3.3-70b-versatile'], g.llm_model)}</select></div>
+            <div class="groq-field"><label>Whisper model</label><select id="fg-whisper" class="input-sm mono" ${dis}>${opt(['whisper-large-v3', 'whisper-large-v3-turbo'], g.whisper_model)}</select></div>
           </div>
-          <div class="groq-field">
-            <label>Primary LLM Model</label>
-            <select id="fg-llm" class="input-sm mono" ${!isAdmin ? 'disabled' : ''}>
-              ${[...new Set([g.llm_model || 'openai/gpt-oss-120b', 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'qwen/qwen3-32b', 'llama-3.1-8b-instant'])].map(m => `<option value="${esc(m)}" ${g.llm_model === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="groq-field">
-            <label>Whisper Model</label>
-            <select id="fg-whisper" class="input-sm mono" ${!isAdmin ? 'disabled' : ''}>
-              ${[...new Set([g.whisper_model || 'whisper-large-v3', 'whisper-large-v3', 'whisper-large-v3-turbo'])].map(m => `<option value="${esc(m)}" ${g.whisper_model === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
-            </select>
-          </div>
-          <div class="groq-field">
-            <label>Routing Priority</label>
-            <select id="fg-route" class="input-sm" ${!isAdmin ? 'disabled' : ''}>
-              <option value="auto" ${g.llm_provider === 'auto' ? 'selected' : ''}>Auto (Colab ↔ Groq)</option>
-              <option value="groq" ${g.llm_provider === 'groq' ? 'selected' : ''}>Groq หลัก (เร็วสุด)</option>
-              <option value="colab" ${g.llm_provider === 'colab' ? 'selected' : ''}>Colab GPU หลัก</option>
-              <option value="local" ${g.llm_provider === 'local' ? 'selected' : ''}>Local PC หลัก</option>
-            </select>
+          <div id="fg-test-out" class="provider-out hidden"></div>
+          <div class="provider-foot">
+            <label class="ios-switch-wrap"><input type="checkbox" class="ios-switch-input" id="fg-enabled" ${g.enabled !== false ? 'checked' : ''} ${dis} /><span class="ios-switch"></span><span class="ios-switch-label">เปิดใช้งาน</span></label>
+            ${isAdmin ? `<div class="row-gap"><button class="btn btn-ghost btn-xs" onclick="testFleetGroq()">ทดสอบ</button><button class="btn btn-primary btn-xs" onclick="saveFleetGroq()">บันทึก</button></div>` : ''}
           </div>
         </div>
-        <div id="fg-test-out" class="muted small hidden"></div>
+
+        <div class="bento-card glass provider-card">
+          <div class="provider-head">
+            <div class="provider-title">
+              <div class="provider-logo">G</div>
+              <div><div class="provider-name">Google AI</div><div class="provider-sub">Gemini API · OpenAI-compatible</div></div>
+            </div>
+            ${stateBadge(gemOn, gm.has_api_key)}
+          </div>
+          <div class="provider-meta">
+            <div><div class="m-label">คำขอวันนี้</div><div class="m-val">${Number(gm.requests_today || 0).toLocaleString()}</div></div>
+            <div><div class="m-label">เวลาตอบเฉลี่ย</div><div class="m-val">${gm.avg_latency_ms ? Math.round(gm.avg_latency_ms) + ' ms' : '–'}</div></div>
+            <div><div class="m-label">ทดสอบล่าสุด</div><div class="m-val" style="font-size:.8rem;font-weight:500;">${gm.last_test?.tested_at ? esc(String(gm.last_test.tested_at).slice(5, 16)) : '–'}</div></div>
+          </div>
+          <div class="provider-fields">
+            <div class="groq-field full"><label>API Key</label><input type="password" id="fgm-key" class="input-sm mono" placeholder="${esc(gm.api_key_masked || 'AIza…')}" ${dis} /></div>
+            <div class="groq-field full"><label>Model</label><select id="fgm-llm" class="input-sm mono" ${dis}>${opt(['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'], gm.llm_model)}</select></div>
+          </div>
+          <div id="fgm-test-out" class="provider-out hidden"></div>
+          <div class="provider-foot">
+            <label class="ios-switch-wrap"><input type="checkbox" class="ios-switch-input" id="fgm-enabled" ${gm.enabled ? 'checked' : ''} ${dis} /><span class="ios-switch"></span><span class="ios-switch-label">เปิดใช้งาน</span></label>
+            ${isAdmin ? `<div class="row-gap"><button class="btn btn-ghost btn-xs" onclick="testFleetGemini()">ทดสอบ</button><button class="btn btn-primary btn-xs" onclick="saveFleetGemini()">บันทึก</button></div>` : ''}
+          </div>
+        </div>
       `;
     }
 
@@ -863,7 +875,7 @@ async function loadNodesPage() {
             n.session_percent || 0
           );
         } else if (isSleeping) {
-          sessionHtml = `<div class="small" style="color:#A855F7;">พักเครื่องอัตโนมัติ (${esc(n.sleep_reason || 'idle')}) เมื่อ ${esc(n.sleep_at || '-')} — จะปลุกอัตโนมัติเมื่อมีคำขอใช้งาน</div>`;
+          sessionHtml = `<div class="small" style="color:var(--ios-purple);">พักเครื่องอัตโนมัติ (${esc(n.sleep_reason || 'idle')}) เมื่อ ${esc(n.sleep_at || '-')} — จะปลุกอัตโนมัติเมื่อมีคำขอใช้งาน</div>`;
         } else {
           sessionHtml = `<div class="muted small">ยังไม่ได้เชื่อมต่อ (กด "ปลุก Colab" หรือ "เปิด Colab ↗")</div>`;
         }
@@ -1232,15 +1244,55 @@ async function saveFleetGroq() {
     groq_enabled: Boolean($('fg-enabled')?.checked),
     groq_llm_model: $('fg-llm')?.value || 'openai/gpt-oss-120b',
     groq_whisper_model: $('fg-whisper')?.value || 'whisper-large-v3',
-    llm_provider: $('fg-route')?.value || 'auto',
   };
   const key = ($('fg-key')?.value || '').trim();
   if (key) payload.groq_api_key = key;
   try {
     await api('/api/groq/config', { method: 'POST', body: JSON.stringify(payload) });
-    toast('บันทึกการตั้งค่า Groq Cloud แล้ว', 'success');
+    toast('บันทึกการตั้งค่า Groq แล้ว', 'success');
     loadNodesPage();
   } catch (err) { toast(err.message, 'error'); }
+}
+
+async function saveRoutingProvider() {
+  try {
+    await api('/api/groq/config', { method: 'POST', body: JSON.stringify({ llm_provider: $('fg-route')?.value || 'auto' }) });
+    toast('เปลี่ยนผู้ให้บริการหลักแล้ว', 'success');
+    loadNodesPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function saveFleetGemini() {
+  const payload = {
+    gemini_enabled: Boolean($('fgm-enabled')?.checked),
+    gemini_llm_model: $('fgm-llm')?.value || 'gemini-2.5-flash',
+  };
+  const key = ($('fgm-key')?.value || '').trim();
+  if (key) payload.gemini_api_key = key;
+  try {
+    await api('/api/gemini/config', { method: 'POST', body: JSON.stringify(payload) });
+    toast('บันทึกการตั้งค่า Google AI แล้ว', 'success');
+    loadNodesPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function testFleetGemini() {
+  const out = $('fgm-test-out');
+  const payload = { gemini_llm_model: $('fgm-llm')?.value || 'gemini-2.5-flash' };
+  const key = ($('fgm-key')?.value || '').trim();
+  if (key) payload.gemini_api_key = key;
+  if (out) { out.classList.remove('hidden'); out.textContent = 'กำลังทดสอบ Google AI…'; }
+  try {
+    const res = await api('/api/gemini/test', { method: 'POST', body: JSON.stringify(payload) });
+    const sel = $('fgm-llm');
+    if (sel && Array.isArray(res.llm_models) && res.llm_models.length) {
+      const cur = sel.value;
+      sel.innerHTML = [...new Set([cur, ...res.llm_models])].filter(Boolean).map(m => `<option value="${esc(m)}" ${m === cur ? 'selected' : ''}>${esc(m)}</option>`).join('');
+    }
+    if (out) out.textContent = `ใช้งานได้ · ${res.models_count} โมเดล · ${Math.round(res.latency_ms || 0)} ms — “${res.reply}”`;
+  } catch (err) {
+    if (out) out.textContent = `ทดสอบไม่ผ่าน: ${err.message}`;
+  }
 }
 
 async function testFleetGroq() {
@@ -1285,7 +1337,7 @@ function openRestartNodeModal(nodeId, nodeName) {
         <p class="muted small" style="margin:0 0 0.65rem;">รีสตาร์ทเฉพาะ Ollama Server ภายใน Colab เพื่อล้าง VRAM ค้างโดยไม่หลุด WebSocket</p>
         <button class="btn btn-ghost btn-pill btn-sm" onclick="closeModal();powerNode(${nodeId}, 'restart_ollama')">↻ รีสตาร์ท Ollama</button>
       </div>
-      <div class="bento-card" style="padding:0.9rem;border:1px solid rgba(255,69,58,0.3);background:rgba(255,69,58,0.06);">
+      <div class="bento-card" style="padding:0.9rem;border:1px solid color-mix(in srgb, var(--ios-red) 30%, transparent);background:color-mix(in srgb, var(--ios-red) 5%, transparent);">
         <div style="font-weight:600;margin-bottom:0.25rem;color:var(--ios-red);">2. Hard Reset Runtime (ตัดเครื่องเก่า -> ดึงเครื่อง Colab ใหม่)</div>
         <p class="muted small" style="margin:0 0 0.65rem;">ตัดการเชื่อมต่อ Runtime ปัจจุบันเพื่อให้ Google Colab จองเครื่อง VM ใหม่ (ทราฟฟิกจะสลับไปเครื่องสำรองอัตโนมัติทันที ไม่มี Downtime)</p>
         <div class="row-gap">
@@ -2168,7 +2220,7 @@ async function loadWhisperMonitor() {
               </div>
             </div>
             <div style="height:6px;border-radius:99px;background:rgba(128,128,128,0.2);overflow:hidden;margin:6px 0;">
-              <div style="height:100%;width:${pct}%;background:${j.status === 'failed' || j.status === 'cancelled' ? '#ef4444' : '#10b981'};transition:width 0.35s ease;"></div>
+              <div style="height:100%;width:${pct}%;background:${j.status === 'failed' || j.status === 'cancelled' ? 'var(--ios-red)' : 'var(--ios-green)'};transition:width 0.35s ease;"></div>
             </div>
             <div class="muted small" style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
               <span>${esc(j.phase || '')} ${durTxt ? `· ${durTxt}` : ''} ${j.segments_count ? `· ${j.segments_count} ประโยค` : ''}</span>

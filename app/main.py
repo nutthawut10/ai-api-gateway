@@ -2014,7 +2014,7 @@ def _get_groq_config() -> dict[str, Any]:
     llm_model = (s.get("groq_llm_model") or "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
     whisper_model = (s.get("groq_whisper_model") or "whisper-large-v3-turbo").strip() or "whisper-large-v3-turbo"
     llm_provider = (s.get("llm_provider") or "auto").strip().lower()
-    if llm_provider not in ("auto", "groq", "colab", "local"):
+    if llm_provider not in ("auto", "groq", "gemini", "colab", "local"):
         llm_provider = "auto"
     whisper_provider = (s.get("whisper_provider") or "auto").strip().lower()
     if whisper_provider not in ("auto", "groq", "colab"):
@@ -2052,6 +2052,90 @@ def _clean_whisper_text(txt: str, prev_txt: str = "") -> str:
     if prev_txt and s == prev_txt:
         return ""
     return s
+
+
+GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+_GROQ_MODEL_PREFIXES = ("llama-3.", "llama-4", "qwen/", "openai/gpt-oss", "groq/", "moonshotai/", "meta-llama/")
+
+
+def _get_gemini_config() -> dict[str, Any]:
+    s = get_all_settings()
+    key = (s.get("gemini_api_key") or s.get("fallback_api_key") or "").strip()
+    return {
+        "api_key": key,
+        "enabled": _is_truthy_setting(s.get("gemini_enabled", "1" if key else "0")),
+        "llm_model": (s.get("gemini_llm_model") or "gemini-2.5-flash").strip() or "gemini-2.5-flash",
+    }
+
+
+def _cloud_provider_order(groq_cfg: dict[str, Any], gem_cfg: dict[str, Any], model_name: str, has_online_nodes: bool) -> list[str]:
+    """Ordered cloud providers to try for a chat request (empty list => use Colab/Local nodes directly)."""
+    available = []
+    if groq_cfg["enabled"] and groq_cfg["api_key"]:
+        available.append("groq")
+    if gem_cfg["enabled"] and gem_cfg["api_key"]:
+        available.append("gemini")
+    if not available:
+        return []
+    ml = (model_name or "").strip().lower()
+    prov = groq_cfg["llm_provider"]
+    if ml.startswith(("gemini", "google/", "gemma")):
+        order = ["gemini", "groq"]
+    elif ml.startswith(_GROQ_MODEL_PREFIXES):
+        order = ["groq", "gemini"]
+    elif prov == "groq":
+        order = ["groq", "gemini"]
+    elif prov == "gemini":
+        order = ["gemini", "groq"]
+    elif has_online_nodes:
+        # auto / colab / local with an online node: serve on our own compute first
+        return []
+    else:
+        order = ["groq", "gemini"]
+    return [p for p in order if p in available]
+
+
+async def _call_gemini_chat(body: dict[str, Any], gemini_key: str, default_model: str) -> tuple[int, dict[str, Any], str]:
+    payload = dict(body)
+    for k in ("options", "target_node_type", "repeat_penalty", "num_ctx"):
+        payload.pop(k, None)
+    payload["stream"] = False
+    raw_model = str(payload.get("model") or default_model).strip()
+    if raw_model.lower().startswith("google/"):
+        raw_model = raw_model[7:]
+    if not raw_model.lower().startswith(("gemini", "gemma")):
+        raw_model = default_model
+    payload["model"] = raw_model
+    headers = {"Authorization": f"Bearer {gemini_key}", "Content-Type": "application/json"}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=12.0), follow_redirects=True) as client:
+        resp = await client.post(f"{GEMINI_OPENAI_BASE}/chat/completions", headers=headers, json=payload)
+    try:
+        data = resp.json()
+    except Exception:
+        data = {"error": {"message": resp.text[:500]}}
+    if isinstance(data, list) and data:
+        data = data[0] if isinstance(data[0], dict) else {"error": {"message": str(data)[:500]}}
+    return resp.status_code, data, raw_model
+
+
+def _completion_to_sse(data: dict[str, Any], model_name: str) -> StreamingResponse:
+    """Wrap a non-streaming OpenAI completion as a minimal SSE stream for clients that asked stream=true."""
+    async def _gen():
+        content_text = ""
+        choices = data.get("choices") if isinstance(data, dict) else []
+        if choices and isinstance(choices[0], dict):
+            content_text = str((choices[0].get("message") or {}).get("content") or "")
+        cid = data.get("id") or f"chatcmpl-{uuid.uuid4().hex[:10]}"
+        created = data.get("created") or int(time.time())
+        mdl = data.get("model") or model_name
+        first = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": mdl,
+                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": content_text}, "finish_reason": None}]}
+        yield f"data: {json.dumps(first, ensure_ascii=False)}\n\n".encode("utf-8")
+        done = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": mdl,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        yield f"data: {json.dumps(done, ensure_ascii=False)}\n\n".encode("utf-8")
+        yield b"data: [DONE]\n\n"
+    return StreamingResponse(_gen(), media_type="text/event-stream")
 
 
 def _should_route_llm_to_groq(groq_cfg: dict[str, Any], model_name: str, has_online_nodes: bool) -> bool:
@@ -2113,8 +2197,13 @@ async def v1_models(request: Request, response: Response):
                 models_set.append(ms)
     groq_cfg = _get_groq_config()
     if groq_cfg["enabled"] and groq_cfg["api_key"]:
-        for gm in ("llama-3.3-70b-versatile", "qwen/qwen3-32b", "llama-3.1-8b-instant"):
-            if gm not in models_set:
+        for gm in (groq_cfg["llm_model"], "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3-32b"):
+            if gm and gm not in models_set:
+                models_set.append(gm)
+    gem_cfg = _get_gemini_config()
+    if gem_cfg["enabled"] and gem_cfg["api_key"]:
+        for gm in (gem_cfg["llm_model"], "gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"):
+            if gm and gm not in models_set:
                 models_set.append(gm)
     if not models_set:
         models_set = ["qwen2.5-7b", "llama-3.1-8b", "typhoon-ocr"]
@@ -2166,7 +2255,83 @@ async def v1_chat_completions(request: Request, response: Response):
     if target_type in ("auto", "colab") and not any(str(n.get("node_type") or "colab") != "local" for n in nodes):
         asyncio.create_task(_trigger_colab_auto_wake(reason=f"chat:{model_name}"))
     groq_cfg = _get_groq_config()
-    if _should_route_llm_to_groq(groq_cfg, model_name, has_online_nodes=bool(nodes)):
+    gem_cfg = _get_gemini_config()
+    cors_hdr = {"Access-Control-Allow-Origin": request.headers.get("origin") or "*"}
+    cloud_errors: list[str] = []
+    for prov in _cloud_provider_order(groq_cfg, gem_cfg, model_name, has_online_nodes=bool(nodes)):
+        t0 = time.perf_counter()
+        try:
+            if prov == "groq":
+                sc, data, used_model = await _call_groq_chat(
+                    body,
+                    groq_key=groq_cfg["api_key"],
+                    default_model=groq_cfg["llm_model"],
+                    force_model_map=True,
+                )
+                # Groq limits are per-model (TPM): on 429/413 retry on sibling models before leaving Groq
+                if sc in (413, 429):
+                    for alt in ("llama-3.3-70b-versatile", "openai/gpt-oss-20b", "meta-llama/llama-4-scout-17b-16e-instruct"):
+                        if alt == used_model:
+                            continue
+                        alt_body = dict(body)
+                        alt_body["model"] = alt
+                        sc2, data2, used2 = await _call_groq_chat(
+                            alt_body, groq_key=groq_cfg["api_key"], default_model=alt, force_model_map=False,
+                        )
+                        if sc2 < 400:
+                            sc, data, used_model = sc2, data2, used2
+                            break
+            else:
+                sc, data, used_model = await _call_gemini_chat(body, gem_cfg["api_key"], gem_cfg["llm_model"])
+        except Exception as cloud_exc:
+            cloud_errors.append(f"{prov}: {cloud_exc}")
+            log_gateway_request(
+                api_key_id=caller["api_key_id"], user_id=caller["user_id"], node_id=None,
+                endpoint="/v1/chat/completions", model_name=f"{prov}:{model_name}", status_code=502,
+                latency_ms=(time.perf_counter() - t0) * 1000.0, request_preview=req_preview,
+                error_message=str(cloud_exc)[:500], client_ip=ip,
+            )
+            continue
+        lat = (time.perf_counter() - t0) * 1000.0
+        usage = data.get("usage") if isinstance(data, dict) else {}
+        log_gateway_request(
+            api_key_id=caller["api_key_id"],
+            user_id=caller["user_id"],
+            node_id=None,
+            endpoint="/v1/chat/completions",
+            model_name=f"{prov}:{used_model}",
+            status_code=sc,
+            latency_ms=lat,
+            prompt_tokens=int((usage or {}).get("prompt_tokens") or 0),
+            completion_tokens=int((usage or {}).get("completion_tokens") or 0),
+            request_preview=req_preview,
+            response_preview=json.dumps(data, ensure_ascii=False)[:1000],
+            error_message="" if sc < 400 else str((data or {}).get("error") or "")[:500],
+            client_ip=ip,
+        )
+        if sc < 400:
+            if is_stream:
+                resp = _completion_to_sse(data, used_model)
+                resp.headers.update(cors_hdr)
+                return resp
+            return JSONResponse(status_code=sc, content=data, headers=cors_hdr)
+        cloud_errors.append(f"{prov}: HTTP {sc}")
+        # Rate limit / overload / auth problems -> try next provider; client-side 400s are returned as-is
+        if sc not in (401, 402, 403, 404, 408, 413, 429, 500, 502, 503, 504):
+            return JSONResponse(status_code=sc, content=data, headers=cors_hdr)
+
+    if cloud_errors and nodes:
+        # Cloud providers failed: fall back to our own Colab GPU / Local nodes with a local model name
+        if str(body.get("model") or "").lower().startswith(_GROQ_MODEL_PREFIXES + ("gemini", "google/", "gemma")):
+            body["model"] = "qwen2.5:7b"
+    elif cloud_errors and not nodes:
+        return JSONResponse(
+            status_code=502,
+            content={"error": {"message": "All cloud providers failed: " + "; ".join(cloud_errors), "type": "bad_gateway"}},
+            headers=cors_hdr,
+        )
+
+    if False:  # legacy single-provider Groq block retained below for reference (disabled)
         t0 = time.perf_counter()
         try:
             sc, data, used_model = await _call_groq_chat(
@@ -3484,7 +3649,7 @@ def admin_update_settings(payload: SettingsUpdateIn, _: dict[str, Any] = Depends
         set_setting("groq_whisper_model", payload.groq_whisper_model.strip())
     if payload.llm_provider is not None:
         lp = payload.llm_provider.strip().lower()
-        if lp in ("auto", "groq", "colab", "local"):
+        if lp in ("auto", "groq", "gemini", "colab", "local"):
             set_setting("llm_provider", lp)
     if payload.whisper_provider is not None:
         wp = payload.whisper_provider.strip().lower()
@@ -3562,12 +3727,129 @@ class GroqConfigIn(BaseModel):
     groq_api_key: Optional[str] = Field(None, max_length=300)
     groq_llm_model: Optional[str] = Field(None, max_length=120)
     groq_whisper_model: Optional[str] = Field(None, max_length=120)
-    llm_provider: Optional[str] = Field(None, pattern="^(auto|groq|colab|local)$")
+    llm_provider: Optional[str] = Field(None, pattern="^(auto|groq|gemini|colab|local)$")
     whisper_provider: Optional[str] = Field(None, pattern="^(auto|groq|colab)$")
+
+
+def _provider_usage_today(prefix: str) -> dict[str, Any]:
+    today_start = now_dt().replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    out = {"requests_today": 0, "errors_today": 0, "tokens_today": 0, "avg_latency_ms": 0.0}
+    try:
+        with db_session() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END), 0) AS errs,
+                       COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS toks,
+                       COALESCE(AVG(CASE WHEN status_code < 400 THEN latency_ms END), 0) AS lat
+                FROM request_logs
+                WHERE created_at >= ? AND (LOWER(model_name) LIKE ? OR LOWER(model_name) LIKE ?)
+                """,
+                (today_start, f"{prefix}:%", f"{prefix}/%"),
+            ).fetchone()
+            if row:
+                out = {
+                    "requests_today": int(row["cnt"] or 0),
+                    "errors_today": int(row["errs"] or 0),
+                    "tokens_today": int(row["toks"] or 0),
+                    "avg_latency_ms": round(float(row["lat"] or 0.0), 1),
+                }
+    except Exception:
+        pass
+    return out
 
 
 @app.get("/api/groq/status")
 def get_groq_status(_: dict[str, Any] = Depends(get_current_user)):
+    g = _get_groq_config()
+    return {
+        "enabled": g["enabled"],
+        "has_api_key": bool(g["api_key"]),
+        "api_key_masked": _mask_secret(g["api_key"]),
+        "llm_model": g["llm_model"],
+        "whisper_model": g["whisper_model"],
+        "llm_provider": g["llm_provider"],
+        "whisper_provider": g["whisper_provider"],
+        **_provider_usage_today("groq"),
+        "rate_limits": dict(_GROQ_LAST_RL),
+    }
+
+
+class GeminiConfigIn(BaseModel):
+    gemini_enabled: Optional[bool] = None
+    gemini_api_key: Optional[str] = Field(None, max_length=300)
+    gemini_llm_model: Optional[str] = Field(None, max_length=120)
+
+
+class GeminiTestIn(BaseModel):
+    gemini_api_key: Optional[str] = Field(None, max_length=300)
+    gemini_llm_model: Optional[str] = Field(None, max_length=120)
+
+
+@app.get("/api/gemini/status")
+def get_gemini_status(_: dict[str, Any] = Depends(get_current_user)):
+    gm = _get_gemini_config()
+    return {
+        "enabled": gm["enabled"],
+        "has_api_key": bool(gm["api_key"]),
+        "api_key_masked": _mask_secret(gm["api_key"]),
+        "llm_model": gm["llm_model"],
+        **_provider_usage_today("gemini"),
+        "last_test": json.loads(get_setting("gemini_last_test", "{}") or "{}"),
+    }
+
+
+@app.post("/api/gemini/config")
+def save_gemini_config(payload: GeminiConfigIn, user: dict[str, Any] = Depends(require_admin)):
+    if payload.gemini_api_key is not None and payload.gemini_api_key.strip():
+        set_setting("gemini_api_key", payload.gemini_api_key.strip())
+    if payload.gemini_enabled is not None:
+        set_setting("gemini_enabled", "1" if payload.gemini_enabled else "0")
+    if payload.gemini_llm_model is not None and payload.gemini_llm_model.strip():
+        set_setting("gemini_llm_model", payload.gemini_llm_model.strip())
+    return {"ok": True, **get_gemini_status(user)}
+
+
+@app.post("/api/gemini/test")
+async def test_gemini(payload: Optional[GeminiTestIn] = Body(default=None), _: dict[str, Any] = Depends(require_admin)):
+    gm = _get_gemini_config()
+    api_key = ((payload.gemini_api_key if payload else None) or "").strip() or gm["api_key"]
+    model = ((payload.gemini_llm_model if payload else None) or "").strip() or gm["llm_model"]
+    if not api_key:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ระบุ Google AI API Key (AIza...)")
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            m_resp = await client.get(f"{GEMINI_OPENAI_BASE}/models", headers=headers)
+            if m_resp.status_code >= 400:
+                raise HTTPException(status_code=400, detail=f"Google AI /models HTTP {m_resp.status_code}: {m_resp.text[:250]}")
+            ids = [str(m.get("id") or "").replace("models/", "") for m in ((m_resp.json() or {}).get("data") or []) if isinstance(m, dict)]
+            chat_models = sorted({i for i in ids if i.startswith("gemini") and not any(x in i for x in ("embedding", "tts", "image", "live", "audio"))})
+            c_resp = await client.post(
+                f"{GEMINI_OPENAI_BASE}/chat/completions",
+                headers=headers,
+                json={"model": model, "messages": [{"role": "user", "content": "ตอบสั้นๆ เป็นภาษาไทยว่า: เชื่อมต่อ Google AI สำเร็จ"}], "max_tokens": 60},
+            )
+            if c_resp.status_code >= 400:
+                raise HTTPException(status_code=400, detail=f"Google AI Chat HTTP {c_resp.status_code}: {c_resp.text[:250]}")
+            body = c_resp.json() or {}
+            if isinstance(body, list) and body:
+                body = body[0]
+            reply = str((((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        result = {"ok": True, "models_count": len(chat_models), "llm_models": chat_models[:30], "model_tested": model,
+                  "latency_ms": latency_ms, "reply": reply, "tested_at": now_str()}
+        set_setting("gemini_last_test", json.dumps({k: result[k] for k in ("ok", "model_tested", "latency_ms", "tested_at", "models_count")}, ensure_ascii=False))
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"เชื่อมต่อ Google AI ไม่สำเร็จ: {exc}")
+
+
+@app.get("/api/groq/status-legacy", include_in_schema=False)
+def _get_groq_status_legacy(_: dict[str, Any] = Depends(get_current_user)):
     g = _get_groq_config()
     today_start = now_dt().replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
     req_today = 0

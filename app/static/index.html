@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -111,7 +111,7 @@
           </button>
           <button class="nav-item" data-page="nodes" onclick="navigate('nodes')">
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span>
-            <span>Colab &amp; Local LLM</span>
+            <span>Compute &amp; Providers</span>
           </button>
           <button class="nav-item" data-page="keys" onclick="navigate('keys')">
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/><path d="m16 7 2 2"/></svg></span>
@@ -319,18 +319,24 @@
         <section id="page-nodes" class="page hidden">
           <div class="page-head">
             <div>
-              <h2>AI Compute &amp; Groq Control</h2>
-              <p class="muted small">จัดการ Groq Cloud LPU, Google Colab GPU (พักอัตโนมัติเมื่อว่าง &amp; ปลุกเมื่อใช้งานจริง) และ Local Backup</p>
+              <h2>Compute &amp; Providers</h2>
+              <p class="muted small">ผู้ให้บริการ AI บนคลาวด์ (Groq, Google AI) และเครื่องประมวลผลของเราเอง (Colab GPU, Local PC) — สลับกันอัตโนมัติเมื่อตัวใดตัวหนึ่งไม่พร้อม</p>
             </div>
             <div class="head-actions">
               <button class="btn btn-ghost btn-pill btn-sm" onclick="loadNodesPage()">รีเฟรช</button>
-              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="openCreateNodeModal()">+ เพิ่มเครื่อง</button>
+              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="openCreateNodeModal()">เพิ่มเครื่อง</button>
             </div>
           </div>
 
           <div id="nodes-fleet-summary" class="fleet-stat-strip"></div>
+
+          <div class="section-label">Cloud providers</div>
+          <div id="nodes-groq-panel" class="provider-grid"></div>
+
+          <div class="section-label">Routing &amp; power</div>
           <div id="nodes-failover-bar" class="bento-card glass fleet-policy-card"></div>
-          <div id="nodes-groq-panel" class="bento-card glass groq-manager-card"></div>
+
+          <div class="section-label">Compute nodes</div>
           <div id="nodes-page-grid" class="nodes-fleet-grid"></div>
         </section>
 
@@ -636,6 +642,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>
