@@ -1617,3 +1617,86 @@ input:focus, select:focus, textarea:focus {
   .chat-composer-wrap { padding: 8px 10px 10px; }
   .chat-msg.user.modern-msg .chat-msg-body { max-width: 88%; }
 }
+
+/* =====================================================================
+   Rich Chat Markdown, Tables, Charts, Mermaid & Image Gen (v4.3)
+   ===================================================================== */
+#chat-model { padding-left: 10px; padding-right: 26px; }
+#page-chat .chatgpt-shell { height: calc(100dvh - 120px); min-height: 480px; }
+.chat-composer-wrap { padding: 10px 18px 16px; }
+.chat-image-mode-bar {
+  max-width: 780px; margin: 0 auto 8px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 12px; border-radius: 10px;
+  font-size: 12px; background: var(--bg-subtle, rgba(0,0,0,0.04));
+  border: 1px solid var(--border); color: var(--text-1);
+}
+#chat-img-btn.is-active {
+  background: var(--text-1); color: var(--bg-card, #fff); border-radius: 8px;
+}
+
+.chat-msg.assistant.modern-msg .chat-msg-body { word-wrap: break-word; overflow-wrap: anywhere; }
+.md-p { margin: 0 0 10px; line-height: 1.65; }
+.md-p:last-child { margin-bottom: 0; }
+.md-h { margin: 16px 0 8px; font-weight: 600; line-height: 1.35; color: var(--text-1); }
+.md-h:first-child { margin-top: 0; }
+.md-h1 { font-size: 19px; }
+.md-h2 { font-size: 16.5px; }
+.md-h3 { font-size: 15px; }
+.md-h4 { font-size: 14px; }
+.md-hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+.md-ul, .md-ol { margin: 6px 0 10px; padding-left: 22px; line-height: 1.62; }
+.md-ul li, .md-ol li { margin-bottom: 4px; }
+.md-quote {
+  margin: 8px 0 10px; padding: 8px 12px; border-left: 3px solid var(--text-3);
+  background: var(--bg-subtle, rgba(0,0,0,0.03)); border-radius: 0 8px 8px 0;
+  color: var(--text-2);
+}
+.md-link { color: var(--accent-blue, #2563eb); text-decoration: underline; text-underline-offset: 2px; }
+
+/* GFM Tables */
+.md-table-wrap {
+  margin: 10px 0 12px; overflow-x: auto; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-card);
+}
+.md-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.md-table th, .md-table td {
+  padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.md-table th {
+  font-weight: 600; color: var(--text-1);
+  background: var(--bg-subtle, rgba(0,0,0,0.03)); white-space: nowrap;
+}
+.md-table tbody tr:last-child td { border-bottom: none; }
+.md-table tbody tr:hover td { background: var(--bg-subtle, rgba(0,0,0,0.02)); }
+
+/* Mermaid & Chart.js blocks */
+.md-mermaid-wrap, .md-chart-wrap {
+  margin: 12px 0; border-radius: 12px; border: 1px solid var(--border);
+  background: var(--bg-card); overflow: hidden;
+}
+.md-visual-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 7px 12px; font-size: 11.5px; font-weight: 600; color: var(--text-2);
+  border-bottom: 1px solid var(--border); background: var(--bg-subtle, rgba(0,0,0,0.025));
+}
+.md-mermaid-body { padding: 14px; overflow-x: auto; text-align: center; }
+.md-mermaid-body svg { max-width: 100%; height: auto; }
+.md-chart-canvas-box { position: relative; height: 270px; padding: 12px 14px; }
+
+/* Generated Image */
+.chat-gen-img-wrap {
+  margin-top: 10px; border-radius: 12px; border: 1px solid var(--border);
+  overflow: hidden; background: var(--bg-card); max-width: 460px;
+}
+.chat-gen-img { display: block; width: 100%; height: auto; }
+.chat-gen-img-foot {
+  display: flex; justify-content: flex-end; padding: 6px 10px;
+  border-top: 1px solid var(--border); background: var(--bg-subtle, rgba(0,0,0,0.02));
+}
+
+@media (max-width: 760px) {
+  .md-chart-canvas-box { height: 220px; }
+  .chat-gen-img-wrap { max-width: 100%; }
+}

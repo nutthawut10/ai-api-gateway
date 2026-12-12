@@ -4092,6 +4092,71 @@ async def admin_test_webhook(payload: TestWebhookIn, _: dict[str, Any] = Depends
     return res
 
 
+class ChatImageIn(BaseModel):
+    prompt: str = Field(..., min_length=2, max_length=2000)
+    model: str = Field(default="gemini-2.5-flash-image", max_length=80)
+
+
+@app.post("/api/chat/image")
+async def generate_chat_image(payload: ChatImageIn, request: Request, user: dict[str, Any] = Depends(get_current_user)):
+    gem_cfg = _get_gemini_config()
+    if not gem_cfg["api_key"]:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ตั้งค่า Google AI (Gemini) API Key")
+    prompt = payload.prompt.strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="กรุณาระบุคำอธิบายรูปภาพ")
+    allowed_models = (
+        "gemini-2.5-flash-image",
+        "gemini-3.1-flash-image",
+        "gemini-3-pro-image",
+        "gemini-3.1-flash-lite-image",
+    )
+    model = payload.model.strip() if payload.model.strip() in allowed_models else "gemini-2.5-flash-image"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gem_cfg['api_key']}"
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+    }
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=12.0)) as client:
+            resp = await client.post(url, json=body)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"เชื่อมต่อ Google AI Image ไม่ได้: {exc}")
+    lat = round((time.perf_counter() - t0) * 1000.0, 1)
+    try:
+        data = resp.json()
+    except Exception:
+        data = {}
+    if resp.status_code >= 400:
+        err_msg = ((data.get("error") or {}).get("message") if isinstance(data, dict) else "") or resp.text[:300]
+        log_gateway_request(
+            api_key_id=None, user_id=user["id"], node_id=None,
+            endpoint="/api/chat/image", model_name=f"gemini:{model}", status_code=resp.status_code,
+            latency_ms=lat, request_preview=prompt[:500], error_message=err_msg[:500],
+            client_ip=get_client_ip(request),
+        )
+        raise HTTPException(status_code=resp.status_code, detail=f"สร้างรูปไม่สำเร็จ (HTTP {resp.status_code}): {err_msg}")
+    parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+    img_url = ""
+    text_out = ""
+    for p in parts:
+        if "inlineData" in p and p["inlineData"].get("data"):
+            mime = p["inlineData"].get("mimeType") or "image/png"
+            img_url = f"data:{mime};base64,{p['inlineData']['data']}"
+        elif "text" in p and p.get("text"):
+            text_out += str(p["text"])
+    if not img_url:
+        raise HTTPException(status_code=502, detail="Google AI ไม่ได้ส่งรูปภาพกลับมา ลองปรับคำอธิบายอีกครั้ง")
+    log_gateway_request(
+        api_key_id=None, user_id=user["id"], node_id=None,
+        endpoint="/api/chat/image", model_name=f"gemini:{model}", status_code=200,
+        latency_ms=lat, request_preview=prompt[:500], response_preview=(text_out or "[image generated]")[:500],
+        client_ip=get_client_ip(request),
+    )
+    return {"ok": True, "model": model, "text": text_out.strip(), "image_url": img_url, "latency_ms": lat}
+
+
 # ==================== Static SPA Frontend ====================
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

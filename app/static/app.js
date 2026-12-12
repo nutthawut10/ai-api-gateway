@@ -1909,7 +1909,13 @@ function loadSavedChatThreads() {
 }
 
 function saveChatThreads() {
-  try { localStorage.setItem('aigw_chat_threads', JSON.stringify(state.chatThreads.slice(0, 30))); } catch {}
+  try {
+    const slim = state.chatThreads.slice(0, 30).map(t => ({
+      ...t,
+      messages: (t.messages || []).map(m => (m.image_url && m.image_url.startsWith('data:') ? { ...m, image_url: '', content: m.content || '[รูปภาพที่สร้างในเซสชันก่อนหน้า]' } : m)),
+    }));
+    localStorage.setItem('aigw_chat_threads', JSON.stringify(slim));
+  } catch {}
 }
 
 function getActiveThread() {
@@ -1993,25 +1999,202 @@ function renderChatThreadsList() {
   `).join('');
 }
 
-// Lightweight safe Markdown renderer with fenced code block Copy button
+// Rich safe GFM Markdown renderer: tables, headings, lists, blockquotes, code, Mermaid, Chart.js
+const _chatChartInstances = [];
+const _chatPendingVisuals = { charts: {}, mermaids: {} };
+
+function _renderInlineMd(s) {
+  let out = esc(s);
+  out = out.replace(/`([^`\n]+)`/g, '<code class="inline-code mono">$1</code>');
+  out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  out = out.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" class="md-link">$1</a>');
+  return out;
+}
+
 function renderMarkdown(raw) {
-  const codeBlocks = [];
-  let text = String(raw || '').replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    const idx = codeBlocks.length;
-    codeBlocks.push({ lang: lang || 'code', code: code.replace(/\n$/, '') });
-    return `__MDBLOCK_${idx}__`;
+  const blocks = [];
+  let text = String(raw || '').replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    blocks.push({ lang: (lang || 'code').toLowerCase(), code: code.replace(/\n$/, '') });
+    return `\n\n__MDBLOCK_${idx}__\n\n`;
   });
-  text = esc(text);
-  text = text.replace(/`([^`\n]+)`/g, '<code class="inline-code mono">$1</code>');
-  text = text.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  text = text.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
-  text = text.replace(/\n/g, '<br>');
-  codeBlocks.forEach((b, idx) => {
-    const cid = `mdcode-${Date.now()}-${idx}-${Math.floor(Math.random() * 9999)}`;
-    const html = `<div class="md-code-wrap"><div class="md-code-head"><span class="mono">${esc(b.lang)}</span><button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="copyText($('${cid}').textContent,'คัดลอกโค้ดแล้ว')">Copy</button></div><pre class="mono" id="${cid}">${esc(b.code)}</pre></div>`;
-    text = text.replace(`__MDBLOCK_${idx}__`, html);
+
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const htmlParts = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) { i++; continue; }
+
+    // Block placeholder
+    const bm = trimmed.match(/^__MDBLOCK_(\d+)__$/);
+    if (bm) {
+      htmlParts.push(`__MDBLOCK_${bm[1]}__`);
+      i++; continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      htmlParts.push('<hr class="md-hr" />');
+      i++; continue;
+    }
+
+    // Headings
+    const hm = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (hm) {
+      const lvl = hm[1].length;
+      htmlParts.push(`<h${lvl} class="md-h md-h${lvl}">${_renderInlineMd(hm[2])}</h${lvl}>`);
+      i++; continue;
+    }
+
+    // GFM Table
+    if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*\|?\s*$/.test(lines[i + 1])) {
+      const splitRow = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().includes('|') && !lines[i].trim().startsWith('__MDBLOCK_')) {
+        rows.push(splitRow(lines[i]));
+        i++;
+      }
+      const thead = `<thead><tr>${headers.map(h => `<th>${_renderInlineMd(h)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${rows.map(r => `<tr>${headers.map((_, ci) => `<td>${_renderInlineMd(r[ci] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody>`;
+      htmlParts.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
+      continue;
+    }
+
+    // Blockquote
+    if (/^>\s?/.test(trimmed)) {
+      const q = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        q.push(_renderInlineMd(lines[i].trim().replace(/^>\s?/, '')));
+        i++;
+      }
+      htmlParts.push(`<blockquote class="md-quote">${q.join('<br>')}</blockquote>`);
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${_renderInlineMd(lines[i].trim().replace(/^[-*+]\s+/, ''))}</li>`);
+        i++;
+      }
+      htmlParts.push(`<ul class="md-ul">${items.join('')}</ul>`);
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        items.push(`<li>${_renderInlineMd(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      htmlParts.push(`<ol class="md-ol">${items.join('')}</ol>`);
+      continue;
+    }
+
+    // Paragraph (gather until blank line or block start)
+    const para = [];
+    while (i < lines.length) {
+      const cur = lines[i].trim();
+      if (!cur || /^__MDBLOCK_\d+__$/.test(cur) || /^(#{1,4})\s+/.test(cur) || /^(-{3,}|\*{3,})$/.test(cur) || /^[-*+]\s+/.test(cur) || /^\d+\.\s+/.test(cur) || /^>\s?/.test(cur)) break;
+      if (cur.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*\|?\s*$/.test(lines[i + 1])) break;
+      para.push(_renderInlineMd(lines[i]));
+      i++;
+    }
+    if (para.length) htmlParts.push(`<p class="md-p">${para.join('<br>')}</p>`);
+  }
+
+  let html = htmlParts.join('');
+  blocks.forEach((b, idx) => {
+    const uid = `${Date.now()}-${idx}-${Math.floor(Math.random() * 99999)}`;
+    let blockHtml = '';
+    if (b.lang === 'mermaid') {
+      const mid = `mdm-${uid}`;
+      _chatPendingVisuals.mermaids[mid] = b.code;
+      blockHtml = `<div class="md-mermaid-wrap"><div class="md-visual-head"><span>Mermaid Diagram</span><button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="copyText(_chatPendingVisuals.mermaids['${mid}']||'','คัดลอกโค้ด Mermaid แล้ว')">คัดลอก</button></div><div class="md-mermaid-body" id="${mid}"><span class="muted small">กำลังเรนเดอร์แผนภาพ...</span></div></div>`;
+    } else if (b.lang === 'chart' || b.lang === 'chartjs') {
+      const cid = `mdc-${uid}`;
+      _chatPendingVisuals.charts[cid] = b.code;
+      blockHtml = `<div class="md-chart-wrap"><div class="md-visual-head"><span>Chart Visualization</span></div><div class="md-chart-canvas-box"><canvas id="${cid}"></canvas></div></div>`;
+    } else {
+      const cid = `mdcode-${uid}`;
+      blockHtml = `<div class="md-code-wrap"><div class="md-code-head"><span class="mono">${esc(b.lang)}</span><button type="button" class="btn btn-ghost btn-pill btn-xs" onclick="copyText($('${cid}').textContent,'คัดลอกโค้ดแล้ว')">คัดลอก</button></div><pre class="mono" id="${cid}">${esc(b.code)}</pre></div>`;
+    }
+    html = html.replace(`__MDBLOCK_${idx}__`, blockHtml);
   });
-  return text;
+  return html;
+}
+
+async function hydrateChatVisuals() {
+  // Clean up old charts before recreating
+  while (_chatChartInstances.length) {
+    try { _chatChartInstances.pop().destroy(); } catch {}
+  }
+  const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+
+  // Hydrate Chart.js canvases
+  document.querySelectorAll('#chat-stream canvas[id^="mdc-"]').forEach(canvas => {
+    const raw = _chatPendingVisuals.charts[canvas.id];
+    if (!raw || typeof Chart === 'undefined') return;
+    try {
+      const cfg = JSON.parse(raw);
+      cfg.options = cfg.options || {};
+      cfg.options.responsive = true;
+      cfg.options.maintainAspectRatio = false;
+      const tickColor = dark ? '#cbd5e1' : '#475569';
+      const gridColor = dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.08)';
+      if (cfg.type !== 'pie' && cfg.type !== 'doughnut' && cfg.type !== 'polarArea') {
+        cfg.options.scales = cfg.options.scales || {};
+        cfg.options.scales.x = { ...(cfg.options.scales.x || {}), ticks: { color: tickColor }, grid: { color: gridColor } };
+        cfg.options.scales.y = { ...(cfg.options.scales.y || {}), ticks: { color: tickColor }, grid: { color: gridColor } };
+      }
+      cfg.options.plugins = { ...(cfg.options.plugins || {}), legend: { ...(cfg.options.plugins?.legend || {}), labels: { color: tickColor } } };
+      _chatChartInstances.push(new Chart(canvas.getContext('2d'), cfg));
+    } catch (e) {
+      const box = canvas.parentElement;
+      if (box) box.innerHTML = `<pre class="mono small" style="margin:0;white-space:pre-wrap;">${esc(raw)}</pre>`;
+    }
+  });
+
+  // Hydrate Mermaid SVGs
+  const mermaidNodes = document.querySelectorAll('#chat-stream .md-mermaid-body[id^="mdm-"]');
+  if (mermaidNodes.length && typeof mermaid !== 'undefined') {
+    try {
+      mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'neutral', securityLevel: 'strict' });
+    } catch {}
+    for (const el of mermaidNodes) {
+      const code = _chatPendingVisuals.mermaids[el.id];
+      if (!code) continue;
+      try {
+        const { svg } = await mermaid.render(`${el.id}-svg`, code);
+        el.innerHTML = svg;
+      } catch (e) {
+        el.innerHTML = `<pre class="mono small" style="margin:0;white-space:pre-wrap;">${esc(code)}</pre>`;
+      }
+    }
+  }
+}
+
+function toggleChatImageMode(force) {
+  state.chatImageMode = typeof force === 'boolean' ? force : !state.chatImageMode;
+  $('chat-image-mode-bar')?.classList.toggle('hidden', !state.chatImageMode);
+  $('chat-img-btn')?.classList.toggle('is-active', Boolean(state.chatImageMode));
+  const inp = $('chat-input');
+  if (inp) {
+    inp.placeholder = state.chatImageMode
+      ? 'อธิบายรูปภาพที่ต้องการสร้าง... (เช่น ไอคอน AI สไตล์มินิมอลโทนสีขาวดำ)'
+      : 'ถามอะไรก็ได้ หรือพิมพ์ /image เพื่อสร้างรูป... (Enter ส่ง)';
+    if (state.chatImageMode) inp.focus();
+  }
 }
 
 function renderChatStream() {
@@ -2025,23 +2208,23 @@ function renderChatStream() {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
         </div>
         <h3 class="chat-empty-title">วันนี้ให้ AI ช่วยอะไรดีครับ?</h3>
-        <p class="muted small chat-empty-sub">เชื่อมต่อผ่าน AI Gateway — สลับอัตโนมัติระหว่าง Groq · Google AI · Colab GPU · Local PC</p>
+        <p class="muted small chat-empty-sub">รองรับตาราง · กราฟ Chart.js · แผนภาพ Mermaid · สร้างรูปภาพด้วย Google AI</p>
         <div class="chat-prompt-grid">
-          <button class="chat-prompt-card" onclick="$('chat-input').value='สรุปความต่างระหว่าง REST API และ WebSocket พร้อมตัวอย่างการใช้งานจริง';sendChatMessage()">
-            <span class="cpc-title">REST vs WebSocket</span>
-            <span class="cpc-desc">เปรียบเทียบข้อดีและกรณีใช้งานจริง</span>
+          <button class="chat-prompt-card" onclick="$('chat-input').value='สร้างตารางเปรียบเทียบ Groq, Google AI Gemini และ Ollama Local พร้อมแผนภาพ Mermaid ขั้นตอนการเลือกโมเดล';sendChatMessage()">
+            <span class="cpc-title">ตาราง + แผนภาพ</span>
+            <span class="cpc-desc">เปรียบเทียบ LLM พร้อม Mermaid Diagram</span>
           </button>
-          <button class="chat-prompt-card" onclick="$('chat-input').value='ช่วยเขียนโค้ด Python เรียก OpenAI SDK ไปที่ https://ai.nutthawut.dev/v1';sendChatMessage()">
-            <span class="cpc-title">ตัวอย่างโค้ด Python</span>
-            <span class="cpc-desc">เรียกใช้ AI Gateway ผ่าน OpenAI SDK</span>
+          <button class="chat-prompt-card" onclick="$('chat-input').value='สร้างกราฟแท่งเปรียบเทียบยอดขาย Q1-Q4 (Q1=120, Q2=185, Q3=150, Q4=240) ด้วย Chart.js JSON block';sendChatMessage()">
+            <span class="cpc-title">กราฟ Visualization</span>
+            <span class="cpc-desc">สร้างกราฟโต้ตอบด้วย Chart.js</span>
           </button>
-          <button class="chat-prompt-card" onclick="$('chat-input').value='ช่วยร่างอีเมลสรุปความคืบหน้าโปรเจกต์ให้ผู้บริหารแบบกระชับ สุภาพ';sendChatMessage()">
-            <span class="cpc-title">ร่างอีเมลทำงาน</span>
-            <span class="cpc-desc">สรุปความคืบหน้าให้ผู้บริหาร</span>
+          <button class="chat-prompt-card" onclick="$('chat-input').value='/image Modern minimalist workspace desk with laptop and warm natural light, clean editorial photography';sendChatMessage()">
+            <span class="cpc-title">สร้างรูปภาพ AI</span>
+            <span class="cpc-desc">ลองคำสั่ง /image ผ่าน Google AI</span>
           </button>
-          <button class="chat-prompt-card" onclick="$('chat-input').value='ช่วยวางแผนโครงสร้างฐานข้อมูลสำหรับระบบจองห้องประชุม';sendChatMessage()">
-            <span class="cpc-title">ออกแบบ Database</span>
-            <span class="cpc-desc">วางโครงสร้างตารางและ relation</span>
+          <button class="chat-prompt-card" onclick="$('chat-input').value='ออกแบบ ER Diagram ระบบจองห้องประชุมด้วย Mermaid erDiagram และตารางคอลัมน์';sendChatMessage()">
+            <span class="cpc-title">ER Diagram + Schema</span>
+            <span class="cpc-desc">ออกแบบฐานข้อมูลพร้อมรูปผังความสัมพันธ์</span>
           </button>
         </div>
       </div>
@@ -2057,15 +2240,18 @@ function renderChatStream() {
         </div>
       `;
     }
+    const imgHtml = m.image_url
+      ? `<div class="chat-gen-img-wrap"><img src="${m.image_url}" alt="Generated image" class="chat-gen-img" /><div class="chat-gen-img-foot"><a href="${m.image_url}" download="ai-image-${idx}.png" class="btn btn-ghost btn-pill btn-xs">ดาวน์โหลดรูป PNG</a></div></div>`
+      : '';
     return `
       <div class="chat-msg assistant modern-msg">
         <div class="chat-msg-row">
           <div class="chat-ai-avatar" aria-hidden="true">AI</div>
           <div class="chat-msg-col">
-            <div class="chat-msg-body">${renderMarkdown(m.content)}</div>
+            <div class="chat-msg-body">${m.content ? renderMarkdown(m.content) : ''}${imgHtml}</div>
             <div class="chat-msg-foot">
               <span class="mono tabular">${esc(m.meta || '')}</span>
-              <button class="btn btn-ghost btn-pill btn-xs" onclick="copyChatMessage(${idx})">คัดลอก</button>
+              ${m.content ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="copyChatMessage(${idx})">คัดลอก</button>` : ''}
               ${idx === thread.messages.length - 1 ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="regenerateLastReply()">ตอบใหม่</button>` : ''}
             </div>
           </div>
@@ -2074,6 +2260,7 @@ function renderChatStream() {
     `;
   }).join('') + (state.chatSending ? `<div class="chat-msg assistant modern-msg"><div class="chat-msg-row"><div class="chat-ai-avatar" aria-hidden="true">AI</div><div class="chat-msg-col"><div class="chat-msg-body"><div class="typing-dots"><span></span><span></span><span></span></div></div></div></div></div>` : '');
   wrap.scrollTop = wrap.scrollHeight;
+  hydrateChatVisuals();
 }
 
 function copyChatMessage(idx) {
@@ -2125,12 +2312,41 @@ async function sendChatMessage(overridePrompt = null) {
   state.chatSending = true;
   if ($('chat-send-btn')) $('chat-send-btn').disabled = true;
   renderChatStream();
+
+  // Image generation via /image command or Image Mode toggle
+  const imgCmdMatch = prompt.match(/^\/(image|img)\s+([\s\S]+)$/i);
+  if (imgCmdMatch || state.chatImageMode) {
+    const imgPrompt = imgCmdMatch ? imgCmdMatch[2].trim() : prompt;
+    if ($('chat-status-foot')) $('chat-status-foot').textContent = 'กำลังสร้างรูปภาพด้วย Google AI (gemini-2.5-flash-image)...';
+    try {
+      const res = await api('/api/chat/image', {
+        method: 'POST',
+        body: JSON.stringify({ prompt: imgPrompt, model: 'gemini-2.5-flash-image' }),
+      });
+      const meta = `${res.model} • ${Math.round(res.latency_ms || 0)} ms`;
+      thread.messages.push({ role: 'assistant', content: res.text || '', image_url: res.image_url, meta });
+      saveChatThreads();
+      if ($('chat-status-foot')) $('chat-status-foot').textContent = `สร้างรูปสำเร็จ • ${meta}`;
+    } catch (err) {
+      thread.messages.push({ role: 'assistant', content: `สร้างรูปไม่สำเร็จ: ${err.message}`, meta: 'error' });
+      if ($('chat-status-foot')) $('chat-status-foot').textContent = `ผิดพลาด: ${err.message}`;
+      toast(err.message, 'error');
+    } finally {
+      state.chatSending = false;
+      if ($('chat-send-btn')) $('chat-send-btn').disabled = false;
+      renderChatStream();
+      inp?.focus();
+    }
+    return;
+  }
+
   const model = $('chat-model')?.value || 'qwen2.5:1.5b';
   if ($('chat-status-foot')) $('chat-status-foot').textContent = `กำลังคิดคำตอบด้วย ${model} (${state.chatTarget})...`;
 
-  const messages = [];
-  if (state.chatSystem) messages.push({ role: 'system', content: state.chatSystem });
-  thread.messages.forEach(m => messages.push({ role: m.role, content: m.content }));
+  const visualHint = 'This chat UI natively renders GitHub-flavored Markdown tables, Mermaid diagrams (fenced ```mermaid blocks), and interactive Chart.js charts (fenced ```chart blocks containing valid JSON {type, data, options}). Use them whenever presenting structured comparisons, schemas, flows, or numeric data.';
+  const sysText = state.chatSystem ? `${state.chatSystem}\n\n${visualHint}` : visualHint;
+  const messages = [{ role: 'system', content: sysText }];
+  thread.messages.forEach(m => { if (m.content) messages.push({ role: m.role, content: m.content }); });
 
   const t0 = performance.now();
   try {
