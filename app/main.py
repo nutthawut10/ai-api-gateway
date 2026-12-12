@@ -111,6 +111,7 @@ async def _sleep_colab_node(node: dict[str, Any], reason: str = "idle_timeout") 
     with db_session() as conn:
         conn.execute("UPDATE colab_nodes SET status='OFFLINE' WHERE id=?", (nid,))
     set_setting(f"node_sleep_{nid}", json.dumps({"reason": reason, "at": now_str()}, ensure_ascii=False))
+    set_setting(f"node_sleep_block_until_{nid}", str(int(time.time()) + 120))
     set_setting(f"node_wake_status_{nid}", "")
     set_setting(f"node_wake_detail_{nid}", "")
     stopped_remote = False
@@ -120,7 +121,7 @@ async def _sleep_colab_node(node: dict[str, Any], reason: str = "idle_timeout") 
                 await node_ws_registry.call(
                     nid,
                     "exec_cmd",
-                    {"command": "nohup sh -c 'sleep 1; pkill -f \"ollama serve\" 2>/dev/null || true; pkill -9 -f \"ipykernel_launcher\" 2>/dev/null || true' >/dev/null 2>&1 &"},
+                    {"command": "nohup sh -c 'sleep 1; pkill -f \"ollama serve\" 2>/dev/null || true; pkill -9 -f \"colab_kernel_launcher\" 2>/dev/null || true; pkill -9 -f \"ipykernel_launcher\" 2>/dev/null || true' >/dev/null 2>&1 &"},
                     timeout=6.0,
                 )
                 stopped_remote = True
@@ -1393,6 +1394,7 @@ async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, An
 
     if payload.action == "start":
         set_setting(f"node_sleep_{node_id}", "")
+        set_setting(f"node_sleep_block_until_{node_id}", "")
         new_status = "ONLINE" if ws_online else "OFFLINE"
         with db_session() as conn:
             conn.execute("UPDATE colab_nodes SET status=? WHERE id=?", (new_status, node_id))
@@ -1423,6 +1425,7 @@ async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, An
 
     if payload.action == "wake":
         set_setting(f"node_sleep_{node_id}", "")
+        set_setting(f"node_sleep_block_until_{node_id}", "")
         res = await _trigger_colab_auto_wake(reason="manual_wake", target_node_id=node_id, force=True)
         return {
             "ok": bool(res.get("triggered")),
@@ -1748,10 +1751,19 @@ async def node_ws_endpoint(ws: WebSocket):
 
     node = dict(row)
     node_id = int(node["id"])
+    # Reject rapid reconnects from a node that was just put to sleep/stopped
+    try:
+        block_until = int(float(get_setting(f"node_sleep_block_until_{node_id}", "0") or 0))
+    except Exception:
+        block_until = 0
+    if block_until > time.time():
+        await ws.close(code=4002, reason="Node is sleeping")
+        return
     await ws.accept()
     await node_ws_registry.register(node_id, ws)
     _NODE_LAST_ACTIVITY[node_id] = time.monotonic()
     set_setting(f"node_sleep_{node_id}", "")
+    set_setting(f"node_sleep_block_until_{node_id}", "")
 
     new_status = "MAINTENANCE" if node["status"] == "MAINTENANCE" else "ONLINE"
     with db_session() as conn:
