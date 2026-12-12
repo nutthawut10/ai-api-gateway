@@ -4215,6 +4215,18 @@ def serve_generated_video(filename: str):
     return FileResponse(str(fpath), media_type="video/mp4", headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=86400"})
 
 
+@app.delete("/api/media/videos/{filename}")
+def delete_generated_video(filename: str, user: dict[str, Any] = Depends(get_current_user)):
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "", filename)
+    if not safe.endswith(".mp4"):
+        raise HTTPException(status_code=404, detail="Not found")
+    fpath = (VIDEO_DIR / safe).resolve()
+    if not fpath.exists() or fpath.parent != VIDEO_DIR.resolve():
+        raise HTTPException(status_code=404, detail="ไม่พบไฟล์วีดีโอ")
+    fpath.unlink()
+    return {"ok": True, "deleted": safe}
+
+
 async def _enhance_video_ad_prompt(raw_prompt: str) -> str:
     """Turn a short Thai/English ad idea into a rich cinematic English prompt for Wan2.1."""
     sys_msg = (

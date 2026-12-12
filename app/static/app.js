@@ -2454,6 +2454,7 @@ async function openVideoGalleryModal() {
               <div class="row-gap" style="margin-top:6px;">
                 <button class="btn btn-ghost btn-pill btn-xs" onclick="insertVideoIntoChat('${esc(v.video_url)}', ${i}, '${esc(v.prompt || '')}')">ส่งเข้าแชท</button>
                 <a href="${esc(v.video_url)}" download="${esc(v.filename)}" class="btn btn-primary btn-pill btn-xs">ดาวน์โหลด MP4</a>
+                <button class="btn btn-danger-ghost btn-pill btn-xs" onclick="deleteGeneratedVideo('${esc(v.filename)}')">ลบ</button>
               </div>
             </div>
           </div>
@@ -2463,6 +2464,29 @@ async function openVideoGalleryModal() {
     openModal(`คลังวีดีโอโฆษณาที่สร้างแล้ว (${vids.length})`, html);
   } catch (err) {
     openModal('คลังวีดีโอโฆษณาที่สร้างแล้ว', `<div class="small" style="color:var(--ios-red);">โหลดไม่สำเร็จ: ${esc(err.message)}</div>`);
+  }
+}
+
+async function deleteGeneratedVideo(filename) {
+  if (!confirm(`ต้องการลบวีดีโอ "${filename}" ใช่หรือไม่?`)) return;
+  try {
+    await api(`/api/media/videos/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+    // Also remove stale references in local chat threads
+    const targetUrl = `/api/media/videos/${filename}`;
+    (state.chatThreads || []).forEach(t => {
+      (t.messages || []).forEach(m => {
+        if (m.video_url === targetUrl) {
+          m.video_url = '';
+          m.content = (m.content ? m.content + '\n\n' : '') + '*(วีดีโอนี้ถูกลบแล้ว)*';
+        }
+      });
+    });
+    saveChatThreads();
+    renderChatStream();
+    toast('ลบวีดีโอเรียบร้อยแล้ว', 'success');
+    openVideoGalleryModal();
+  } catch (err) {
+    toast(err.message, 'error');
   }
 }
 
