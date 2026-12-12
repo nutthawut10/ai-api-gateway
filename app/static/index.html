@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=13" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -120,6 +120,10 @@
           <button class="nav-item" data-page="settings" onclick="navigate('settings')">
             <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></span>
             <span>Settings &amp; Admin</span>
+          </button>
+          <button class="nav-item" data-page="guide" onclick="navigate('guide')">
+            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span>
+            <span>คู่มือการใช้งาน</span>
           </button>
         </nav>
       </div>
@@ -334,6 +338,7 @@
           <div id="nodes-groq-panel" class="provider-grid"></div>
 
           <div class="section-label">Routing &amp; power</div>
+          <div id="nodes-routing-order" class="bento-card glass routing-order-card"></div>
           <div id="nodes-failover-bar" class="bento-card glass fleet-policy-card"></div>
 
           <div class="section-label">Compute nodes</div>
@@ -587,6 +592,99 @@
             </div>
           </div>
         </section>
+
+        <!-- PAGE 6: GUIDE & DOCUMENTATION -->
+        <section id="page-guide" class="page hidden">
+          <div class="page-head">
+            <div>
+              <h2>คู่มือการใช้งาน AI Gateway</h2>
+              <p class="muted small">วิธีเชื่อมต่อ API, การจัดลำดับ LLM Failover, การตั้งค่า Groq / Google AI และการใช้งาน Google Colab อัตโนมัติ</p>
+            </div>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-pill btn-sm" onclick="navigate('nodes')">ไปหน้า Compute &amp; Providers</button>
+              <button class="btn btn-primary btn-pill btn-sm" onclick="navigate('keys')">จัดการ API Key</button>
+            </div>
+          </div>
+
+          <div class="guide-grid">
+            <div class="bento-card glass guide-card">
+              <h3>1. ภาพรวม &amp; ลำดับการทำงานของ LLM</h3>
+              <p class="muted small">เมื่อมีคำขอเข้ามาที่ <code>/v1/chat/completions</code> ระบบจะเรียกผู้ให้บริการตามลำดับที่คุณตั้งไว้ในหน้า <strong>Compute &amp; Providers → Routing &amp; power</strong> และสลับไปตัวถัดไปอัตโนมัติหากเจอ error (<code>401</code>, <code>402</code>, <code>403</code>, <code>404</code>, <code>429</code>, <code>5xx</code> หรือ timeout)</p>
+              <div class="guide-flow">
+                <span>1. Groq</span><span class="guide-arrow">→</span>
+                <span>2. Google AI</span><span class="guide-arrow">→</span>
+                <span>3. Colab T4</span><span class="guide-arrow">→</span>
+                <span>4. Local PC</span>
+              </div>
+              <ul class="guide-list small">
+                <li><strong>ระบุชื่อโมเดลตรงๆ:</strong> ถ้าระบุ <code>gemini-2.5-flash</code> ระบบจะลอง Google AI ก่อน หรือถ้าระบุ <code>openai/gpt-oss-120b</code> จะลอง Groq ก่อน แล้วค่อย fallback ตามลำดับ</li>
+                <li><strong>Groq 429:</strong> ก่อนสลับออกจาก Groq ระบบจะลองโมเดล Groq ตัวอื่นให้ก่อนอัตโนมัติ (เพราะโควตา TPM แยกต่อโมเดล)</li>
+                <li><strong>ปิดชั่วคราว:</strong> กดเปิด/ปิดสวิตช์ที่แต่ละรายการในตารางลำดับได้ทันที</li>
+              </ul>
+            </div>
+
+            <div class="bento-card glass guide-card">
+              <h3>2. การเรียกใช้งาน API (OpenAI-compatible)</h3>
+              <p class="muted small">สร้าง API Key (<code>sk-gw-...</code>) ที่มีสิทธิ์ <code>llm</code> จากเมนู <strong>API Keys &amp; Quota</strong> แล้วใช้งานเหมือน OpenAI SDK ได้เลย</p>
+              <div class="guide-code-label">cURL</div>
+              <pre class="guide-code"><code>curl https://ai.nutthawut.dev/v1/chat/completions \
+  -H "Authorization: Bearer sk-gw-YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "openai/gpt-oss-120b",
+    "messages": [{"role": "user", "content": "สวัสดี"}]
+  }'</code></pre>
+              <div class="guide-code-label">Python (OpenAI SDK)</div>
+              <pre class="guide-code"><code>from openai import OpenAI
+client = OpenAI(base_url="https://ai.nutthawut.dev/v1", api_key="sk-gw-YOUR_KEY")
+res = client.chat.completions.create(
+    model="gemini-2.5-flash",
+    messages=[{"role": "user", "content": "สรุปประเด็นสำคัญ"}]
+)
+print(res.choices[0].message.content)</code></pre>
+            </div>
+
+            <div class="bento-card glass guide-card">
+              <h3>3. การจัดการ Google AI (Gemini) &amp; เครดิต Ultra</h3>
+              <ul class="guide-list small">
+                <li><strong>เคลมเครดิตรายเดือน:</strong> เข้า <a href="https://me.developers.google.com/benefits" target="_blank" rel="noopener">Google Developer Program Benefits</a> แล้วเลือก Billing Account และติ๊ก <strong>Always use this billing account</strong></li>
+                <li><strong>กฎ Prepay ของ AI Studio:</strong> ต้องมียอดเงินในกระเป๋า Prepay มากกว่า <code>0</code> เครดิตฟรี (\$40/เดือน) จึงจะถูกนำมาหักใช้งานได้ โดยระบบจะ<strong>หักเครดิตฟรีก่อนเสมอ</strong></li>
+                <li><strong>ตรวจสอบยอดเครดิต:</strong> ดูได้ที่ Google Cloud Console → Billing → Credits</li>
+              </ul>
+            </div>
+
+            <div class="bento-card glass guide-card">
+              <h3>4. การปลุก &amp; พัก Google Colab อัตโนมัติ</h3>
+              <ul class="guide-list small">
+                <li><strong>ปลุก Colab:</strong> กดปุ่ม <strong>ปลุก Colab</strong> ระบบจะส่งคำสั่งผ่าน <code>local-pc-backup</code> ให้เปิดลิงก์ Colab พร้อม <code>#ai_wake=1</code></li>
+                <li><strong>ให้กด Run all อัตโนมัติ (ตั้งค่าครั้งเดียว):</strong>
+                  <ol style="margin:4px 0 0;padding-left:18px;">
+                    <li>เปิด <code>chrome://extensions</code> ใน Chrome บนเครื่อง Local PC และเปิด <strong>Developer mode</strong></li>
+                    <li>กด <strong>Load unpacked</strong> แล้วเลือกโฟลเดอร์ <code>ai-gateway\colab-autowake-ext</code></li>
+                    <li>ครั้งถัดไปเมื่อกด <strong>ปลุก Colab</strong> ระบบจะสั่ง <strong>Runtime → Run all</strong> ให้เอง</li>
+                  </ol>
+                </li>
+                <li><strong>พักเครื่อง:</strong> กด <strong>พักเครื่อง</strong> เพื่อหยุด Ollama + Colab kernel และตัดการเชื่อมต่อ WebSocket ทันที (ป้องกัน reconnect 120 วินาที)</li>
+                <li><strong>หมายเหตุการโหลดครั้งแรก:</strong> หลังเปิดเครื่องใหม่ โมเดล <code>qwen2.5:7b</code> (4.7 GB) ใช้เวลาโหลดขึ้น GPU VRAM ครั้งแรก ~1–2 นาที จากนั้นจะตอบได้เร็ว</li>
+              </ul>
+            </div>
+
+            <div class="bento-card glass guide-card guide-span-2">
+              <h3>5. รหัสข้อผิดพลาดที่พบบ่อย &amp; วิธีแก้ไข</h3>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead><tr><th>รหัส</th><th>ความหมาย</th><th>วิธีแก้ไข</th></tr></thead>
+                  <tbody>
+                    <tr><td><code>402</code></td><td>Prepay credits ของ Google AI หมด/เป็น 0</td><td>เติม Prepay ขั้นต่ำที่ <a href="https://aistudio.google.com/billing" target="_blank" rel="noopener">AI Studio Billing</a> (เครดิตฟรีจะถูกหักก่อน)</td></tr>
+                    <tr><td><code>429</code></td><td>เกินโควตา RPM / TPM ของผู้ให้บริการ</td><td>ระบบสลับโมเดล Groq และ fallback ไป Google AI / Colab / Local PC ให้อัตโนมัติ</td></tr>
+                    <tr><td><code>403</code></td><td>API Key ไม่มีสิทธิ์ <code>llm</code> หรือโมเดลถูกจำกัด</td><td>เช็ก Scope และ Allowed Models ในเมนู <strong>API Keys &amp; Quota</strong></td></tr>
+                    <tr><td><code>502</code></td><td>ผู้ให้บริการทั้งหมดไม่พร้อม หรือ Colab timeout</td><td>เช็กสถานะบนหน้า <strong>Compute &amp; Providers</strong> หรือกดทดสอบแต่ละ provider</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
       </main>
 
       <!-- Floating Translucent Bottom Tab Bar (Mobile & Fold 7 <= 520px) -->
@@ -642,6 +740,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

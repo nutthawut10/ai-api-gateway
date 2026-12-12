@@ -2129,31 +2129,128 @@ def _get_gemini_config() -> dict[str, Any]:
     }
 
 
+VALID_ROUTING_PROVIDERS = ("groq", "gemini", "colab", "local")
+
+
+def _get_routing_order() -> list[str]:
+    raw = (get_setting("llm_provider_order", "") or "").strip().lower()
+    if raw:
+        items = [x.strip() for x in raw.split(",") if x.strip() in VALID_ROUTING_PROVIDERS]
+        seen: list[str] = []
+        for it in items:
+            if it not in seen:
+                seen.append(it)
+        for it in VALID_ROUTING_PROVIDERS:
+            if it not in seen:
+                seen.append(it)
+        return seen
+    prov = (get_setting("llm_provider", "groq") or "groq").strip().lower()
+    if prov == "gemini":
+        return ["gemini", "groq", "colab", "local"]
+    if prov == "colab":
+        return ["colab", "local", "groq", "gemini"]
+    if prov == "local":
+        return ["local", "colab", "groq", "gemini"]
+    return ["groq", "gemini", "colab", "local"]
+
+
+def _get_routing_disabled() -> set[str]:
+    raw = (get_setting("llm_provider_disabled", "") or "").strip().lower()
+    return {x.strip() for x in raw.split(",") if x.strip() in VALID_ROUTING_PROVIDERS}
+
+
 def _cloud_provider_order(groq_cfg: dict[str, Any], gem_cfg: dict[str, Any], model_name: str, has_online_nodes: bool) -> list[str]:
     """Ordered cloud providers to try for a chat request (empty list => use Colab/Local nodes directly)."""
+    disabled = _get_routing_disabled()
     available = []
-    if groq_cfg["enabled"] and groq_cfg["api_key"]:
+    if groq_cfg["enabled"] and groq_cfg["api_key"] and "groq" not in disabled:
         available.append("groq")
-    if gem_cfg["enabled"] and gem_cfg["api_key"]:
+    if gem_cfg["enabled"] and gem_cfg["api_key"] and "gemini" not in disabled:
         available.append("gemini")
     if not available:
         return []
     ml = (model_name or "").strip().lower()
-    prov = groq_cfg["llm_provider"]
+    order = _get_routing_order()
     if ml.startswith(("gemini", "google/", "gemma")):
-        order = ["gemini", "groq"]
-    elif ml.startswith(_GROQ_MODEL_PREFIXES):
-        order = ["groq", "gemini"]
-    elif prov == "groq":
-        order = ["groq", "gemini"]
-    elif prov == "gemini":
-        order = ["gemini", "groq"]
-    elif has_online_nodes:
-        # auto / colab / local with an online node: serve on our own compute first
-        return []
-    else:
-        order = ["groq", "gemini"]
+        cloud_order = ["gemini", "groq"]
+        return [p for p in cloud_order if p in available]
+    if ml.startswith(_GROQ_MODEL_PREFIXES):
+        cloud_order = ["groq", "gemini"]
+        return [p for p in cloud_order if p in available]
+    # Follow user's custom priority order; if an online compute node precedes all cloud providers, use compute first
+    if has_online_nodes:
+        for p in order:
+            if p in disabled:
+                continue
+            if p in ("colab", "local"):
+                return []
+            if p in available:
+                break
     return [p for p in order if p in available]
+
+
+class RoutingOrderIn(BaseModel):
+    order: list[str]
+    disabled: list[str] = Field(default_factory=list)
+
+
+@app.get("/api/routing/order")
+def get_routing_order_api(user: dict[str, Any] = Depends(get_current_user)):
+    order = _get_routing_order()
+    disabled = _get_routing_disabled()
+    groq_cfg = _get_groq_config()
+    gem_cfg = _get_gemini_config()
+    with db_session() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT id, node_name, node_type, status, gpu_name, supported_models FROM colab_nodes").fetchall()]
+    colab_online = any(str(r.get("node_type") or "colab") != "local" and r.get("status") == "ONLINE" for r in rows)
+    local_online = any(str(r.get("node_type") or "colab") == "local" and r.get("status") == "ONLINE" for r in rows)
+    meta = {
+        "groq": {
+            "id": "groq", "name": "Groq", "kind": "cloud",
+            "model": groq_cfg["llm_model"],
+            "ready": bool(groq_cfg["enabled"] and groq_cfg["api_key"]),
+            "status": "พร้อมใช้" if (groq_cfg["enabled"] and groq_cfg["api_key"]) else "ปิด/ไม่มี Key",
+        },
+        "gemini": {
+            "id": "gemini", "name": "Google AI", "kind": "cloud",
+            "model": gem_cfg["llm_model"],
+            "ready": bool(gem_cfg["enabled"] and gem_cfg["api_key"]),
+            "status": "พร้อมใช้" if (gem_cfg["enabled"] and gem_cfg["api_key"]) else "ปิด/ไม่มี Key",
+        },
+        "colab": {
+            "id": "colab", "name": "Colab GPU", "kind": "compute",
+            "model": "qwen2.5:7b",
+            "ready": colab_online,
+            "status": "ONLINE" if colab_online else "OFFLINE",
+        },
+        "local": {
+            "id": "local", "name": "Local PC", "kind": "compute",
+            "model": "qwen2.5:1.5b",
+            "ready": local_online,
+            "status": "ONLINE" if local_online else "OFFLINE",
+        },
+    }
+    providers = [{**meta[pid], "enabled": pid not in disabled} for pid in order if pid in meta]
+    return {"ok": True, "order": order, "disabled": sorted(disabled), "providers": providers}
+
+
+@app.post("/api/routing/order")
+def save_routing_order_api(payload: RoutingOrderIn, admin: dict[str, Any] = Depends(require_admin)):
+    cleaned: list[str] = []
+    for p in payload.order:
+        k = str(p or "").strip().lower()
+        if k in VALID_ROUTING_PROVIDERS and k not in cleaned:
+            cleaned.append(k)
+    for k in VALID_ROUTING_PROVIDERS:
+        if k not in cleaned:
+            cleaned.append(k)
+    disabled = sorted({str(p or "").strip().lower() for p in payload.disabled if str(p or "").strip().lower() in VALID_ROUTING_PROVIDERS})
+    set_setting("llm_provider_order", ",".join(cleaned))
+    set_setting("llm_provider_disabled", ",".join(disabled))
+    # Keep legacy llm_provider aligned with the first enabled provider
+    first_enabled = next((p for p in cleaned if p not in disabled), cleaned[0])
+    set_setting("llm_provider", first_enabled)
+    return {"ok": True, "order": cleaned, "disabled": disabled, "llm_provider": first_enabled}
 
 
 async def _call_gemini_chat(body: dict[str, Any], gemini_key: str, default_model: str) -> tuple[int, dict[str, Any], str]:
@@ -2312,8 +2409,15 @@ async def v1_chat_completions(request: Request, response: Response):
     target_type = key_pref if key_pref in ("local", "colab") else (req_pref if req_pref in ("local", "colab") else "auto")
 
     nodes = select_online_nodes(model_name=model_name, target_type=target_type)
+    # Apply user's routing priority & disabled toggles to compute nodes as well
+    routing_order = _get_routing_order()
+    routing_disabled = _get_routing_disabled()
+    nodes = [n for n in nodes if ("local" if str(n.get("node_type") or "colab") == "local" else "colab") not in routing_disabled]
+    if target_type == "auto" and nodes:
+        order_idx = {p: i for i, p in enumerate(routing_order)}
+        nodes.sort(key=lambda n: (order_idx.get("local" if str(n.get("node_type") or "colab") == "local" else "colab", 99), int(n.get("priority") or 99)))
     # If caller requests Colab/auto and no Colab node is currently online, trigger auto-wake in background
-    if target_type in ("auto", "colab") and not any(str(n.get("node_type") or "colab") != "local" for n in nodes):
+    if target_type in ("auto", "colab") and "colab" not in routing_disabled and not any(str(n.get("node_type") or "colab") != "local" for n in nodes):
         asyncio.create_task(_trigger_colab_auto_wake(reason=f"chat:{model_name}"))
     groq_cfg = _get_groq_config()
     gem_cfg = _get_gemini_config()

@@ -35,6 +35,7 @@ const PAGE_TITLES = {
   nodes: 'Compute & Providers',
   keys: 'API Keys & Quota',
   settings: 'Settings & Admin',
+  guide: 'คู่มือการใช้งาน',
 };
 
 function $(id) { return document.getElementById(id); }
@@ -684,17 +685,22 @@ async function inspectLogDrawer(id) {
 async function loadNodesPage() {
   const wrap = $('nodes-page-grid');
   try {
-    const [res, tokRes, policyRes, groqRes, gemRes] = await Promise.all([
+    const [res, tokRes, policyRes, groqRes, gemRes, routeRes] = await Promise.all([
       api('/api/nodes'),
       api('/api/tokens/monitor').catch(() => null),
       api('/api/nodes/fleet-policy').catch(() => null),
       api('/api/groq/status').catch(() => null),
       api('/api/gemini/status').catch(() => null),
+      api('/api/routing/order').catch(() => null),
     ]);
     state.nodes = res.nodes || [];
     state.fleetPolicy = policyRes || {};
     state.groqStatus = groqRes || {};
     state.geminiStatus = gemRes || {};
+    if (routeRes && Array.isArray(routeRes.providers)) {
+      state.routingOrder = routeRes.providers.map(p => ({ ...p }));
+      renderRoutingOrderPanel();
+    }
     const tokenUsageMap = {};
     if (tokRes) {
       [...(tokRes.local?.nodes || []), ...(tokRes.colab?.nodes || [])].forEach(x => { tokenUsageMap[x.id] = x.used_today || 0; });
@@ -1267,9 +1273,100 @@ async function saveFleetGroq() {
 }
 
 async function saveRoutingProvider() {
+  const val = $('fg-route')?.value || 'auto';
   try {
-    await api('/api/groq/config', { method: 'POST', body: JSON.stringify({ llm_provider: $('fg-route')?.value || 'auto' }) });
-    toast('เปลี่ยนผู้ให้บริการหลักแล้ว', 'success');
+    await api('/api/groq/config', { method: 'POST', body: JSON.stringify({ llm_provider: val }) });
+    // Also promote the chosen provider to #1 in the custom routing order
+    const base = {
+      groq: ['groq', 'gemini', 'colab', 'local'],
+      gemini: ['gemini', 'groq', 'colab', 'local'],
+      colab: ['colab', 'local', 'groq', 'gemini'],
+      local: ['local', 'colab', 'groq', 'gemini'],
+    }[val];
+    if (base) {
+      await api('/api/routing/order', { method: 'POST', body: JSON.stringify({ order: base, disabled: (state.routingOrder || []).filter(p => !p.enabled).map(p => p.id) }) });
+    }
+    toast('เปลี่ยนผู้ให้บริการหลักและอัปเดตลำดับแล้ว', 'success');
+    loadNodesPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+function renderRoutingOrderPanel() {
+  const el = $('nodes-routing-order');
+  if (!el) return;
+  const list = state.routingOrder || [];
+  const isAdmin = state.user?.role === 'admin';
+  const enabledChain = list.filter(p => p.enabled).map((p, i) => `<span><strong>${i + 1}.</strong> ${esc(p.name)}</span>`).join('<span class="route-arrow">→</span>') || '<span class="muted">ไม่ได้เปิดใช้งานผู้ให้บริการใด</span>';
+  el.innerHTML = `
+    <div class="route-order-head">
+      <div>
+        <div class="route-order-title">ลำดับการทำงานของ LLM (Failover Priority)</div>
+        <div class="route-flow-preview">${enabledChain}</div>
+      </div>
+      ${isAdmin ? `
+        <div class="row-gap">
+          <button class="btn btn-ghost btn-pill btn-xs" onclick="resetRoutingOrder()">ค่าเริ่มต้น</button>
+          <button class="btn btn-primary btn-pill btn-xs" onclick="saveRoutingOrder()">บันทึกลำดับ</button>
+        </div>` : ''}
+    </div>
+    <div class="route-order-list">
+      ${list.map((p, idx) => `
+        <div class="route-step ${p.enabled ? '' : 'is-disabled'}">
+          <div class="route-step-rank">${idx + 1}</div>
+          <div class="route-step-info">
+            <div class="route-step-name">${esc(p.name)} <span class="badge ${p.ready ? 'badge-success' : 'badge-muted'}">${esc(p.status)}</span></div>
+            <div class="muted small mono">${esc(p.model || '-')}</div>
+          </div>
+          ${isAdmin ? `
+            <div class="route-step-actions">
+              <button class="btn btn-ghost btn-xs" onclick="moveRoutingStep(${idx}, -1)" ${idx === 0 ? 'disabled' : ''} title="เลื่อนขึ้น">↑</button>
+              <button class="btn btn-ghost btn-xs" onclick="moveRoutingStep(${idx}, 1)" ${idx === list.length - 1 ? 'disabled' : ''} title="เลื่อนลง">↓</button>
+              <label class="ios-switch-wrap" title="เปิด/ปิดการใช้งานในลำดับ">
+                <input type="checkbox" class="ios-switch-input" ${p.enabled ? 'checked' : ''} onchange="toggleRoutingStep(${idx}, this.checked)" />
+                <span class="ios-switch"></span>
+              </label>
+            </div>` : ''}
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function moveRoutingStep(idx, delta) {
+  const list = state.routingOrder || [];
+  const next = idx + delta;
+  if (next < 0 || next >= list.length) return;
+  const tmp = list[idx];
+  list[idx] = list[next];
+  list[next] = tmp;
+  renderRoutingOrderPanel();
+}
+
+function toggleRoutingStep(idx, checked) {
+  const list = state.routingOrder || [];
+  if (!list[idx]) return;
+  list[idx].enabled = Boolean(checked);
+  renderRoutingOrderPanel();
+}
+
+function resetRoutingOrder() {
+  const defaults = ['groq', 'gemini', 'colab', 'local'];
+  const byId = Object.fromEntries((state.routingOrder || []).map(p => [p.id, p]));
+  state.routingOrder = defaults.filter(id => byId[id]).map(id => ({ ...byId[id], enabled: true }));
+  renderRoutingOrderPanel();
+}
+
+async function saveRoutingOrder() {
+  const list = state.routingOrder || [];
+  const order = list.map(p => p.id);
+  const disabled = list.filter(p => !p.enabled).map(p => p.id);
+  if (disabled.length === list.length) {
+    toast('ต้องเปิดใช้งานอย่างน้อย 1 ผู้ให้บริการ', 'warning');
+    return;
+  }
+  try {
+    const res = await api('/api/routing/order', { method: 'POST', body: JSON.stringify({ order, disabled }) });
+    toast(`บันทึกลำดับแล้ว: ${res.order.filter(id => !res.disabled.includes(id)).join(' → ')}`, 'success');
     loadNodesPage();
   } catch (err) { toast(err.message, 'error'); }
 }

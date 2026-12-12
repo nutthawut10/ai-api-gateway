@@ -1408,3 +1408,74 @@ input:focus, select:focus, textarea:focus {
   .fleet-stat-strip .fleet-stat-pill { border-right: 0 !important; border-bottom: 1px solid var(--border-subtle) !important; }
   .fleet-stat-strip .fleet-stat-pill:last-child { border-bottom: 0 !important; }
 }
+
+/* =====================================================================
+   Routing Priority & Guide Page (v4.1 Calm Studio)
+   ===================================================================== */
+.routing-order-card { padding: 16px 18px; margin-bottom: 12px; }
+.route-order-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 12px;
+}
+.route-order-title { font-size: 14px; font-weight: 600; color: var(--text-1); }
+.route-flow-preview {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-top: 6px; font-size: 12.5px; color: var(--text-2);
+}
+.route-arrow { color: var(--text-3); }
+.route-order-list {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.route-step {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-subtle, rgba(0,0,0,0.02));
+  transition: opacity 0.15s ease, border-color 0.15s ease;
+}
+.route-step.is-disabled { opacity: 0.48; }
+.route-step-rank {
+  width: 26px; height: 26px; border-radius: 8px; flex-shrink: 0;
+  display: grid; place-items: center;
+  font-size: 12.5px; font-weight: 600;
+  background: var(--text-1); color: var(--bg-card, #fff);
+}
+.route-step-info { flex: 1; min-width: 0; }
+.route-step-name {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  font-size: 13.5px; font-weight: 500; color: var(--text-1);
+}
+.route-step-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.route-step-actions .btn-xs { padding: 3px 7px; min-width: 26px; }
+
+.guide-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px;
+}
+.guide-card { padding: 18px 20px; }
+.guide-card h3 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+.guide-span-2 { grid-column: span 2; }
+.guide-flow {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: 10px 0 12px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-subtle, rgba(0,0,0,0.02));
+  font-size: 13px; font-weight: 500;
+}
+.guide-arrow { color: var(--text-3); }
+.guide-list { margin: 6px 0 0; padding-left: 18px; line-height: 1.65; color: var(--text-2); }
+.guide-list li { margin-bottom: 6px; }
+.guide-code-label { font-size: 11.5px; font-weight: 600; color: var(--text-3); margin: 10px 0 4px; text-transform: uppercase; letter-spacing: 0.04em; }
+.guide-code {
+  margin: 0; padding: 10px 12px; border-radius: 9px;
+  border: 1px solid var(--border); background: var(--bg-subtle, rgba(0,0,0,0.03));
+  font-size: 12px; line-height: 1.5; overflow-x: auto; white-space: pre;
+}
+
+@media (max-width: 820px) {
+  .guide-grid { grid-template-columns: 1fr; }
+  .guide-span-2 { grid-column: span 1; }
+}
+@media (max-width: 480px) {
+  .route-order-list { grid-template-columns: 1fr; }
+  .routing-order-card { padding: 14px; }
+  .guide-card { padding: 14px; }
+}
