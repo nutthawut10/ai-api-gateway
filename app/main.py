@@ -161,9 +161,13 @@ async def _trigger_colab_auto_wake(reason: str = "api_request", target_node_id: 
     set_setting(f"node_last_wake_{nid}", now_str())
 
     colab_url = str(target.get("colab_notebook_url") or "").strip()
+    wake_url = colab_url
+    if wake_url and wake_url.startswith("http") and "ai_wake=" not in wake_url:
+        wake_url = f"{wake_url}#ai_wake=1" if "#" not in wake_url else f"{wake_url}&ai_wake=1"
     webhook_url = get_setting("auto_wake_webhook_url", "").strip()
     via_local = get_setting("auto_wake_via_local_pc", "true").lower() == "true"
     dispatched: list[str] = []
+    errors: list[str] = []
 
     if webhook_url:
         try:
@@ -174,7 +178,7 @@ async def _trigger_colab_auto_wake(reason: str = "api_request", target_node_id: 
                         "event": "wake_colab",
                         "node_id": nid,
                         "node_name": target["node_name"],
-                        "colab_url": colab_url,
+                        "colab_url": wake_url,
                         "google_account": target.get("google_account") or "",
                         "reason": reason,
                     },
@@ -182,30 +186,54 @@ async def _trigger_colab_auto_wake(reason: str = "api_request", target_node_id: 
             dispatched.append("webhook")
         except Exception as e:
             logger.warning("Colab wake webhook error: %s", e)
+            errors.append(f"webhook: {e}")
 
-    if via_local and colab_url and colab_url.startswith("http"):
+    if via_local and wake_url and wake_url.startswith("http"):
         with db_session() as conn:
             local_rows = conn.execute(
                 "SELECT id, node_name FROM colab_nodes WHERE node_type='local' AND status='ONLINE' ORDER BY priority ASC"
             ).fetchall()
+        if not local_rows:
+            errors.append("local_pc: ไม่พบเครื่อง Local PC ที่ออนไลน์")
         for lr in local_rows:
             lid = int(lr["id"])
             if node_ws_registry.is_online(lid):
                 try:
-                    safe_url = colab_url.replace('"', "").replace("'", "")
+                    safe_url = wake_url.replace('"', "").replace("'", "")
                     cmd = f'powershell -NoProfile -Command "Start-Process \'{safe_url}\'"'
                     await node_ws_registry.call(lid, "exec_cmd", {"command": cmd}, timeout=8.0)
                     dispatched.append(f"local_pc:{lr['node_name']}")
                     break
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("Colab wake via local_pc %s failed: %s", lr["node_name"], e)
+                    errors.append(f"local_pc:{lr['node_name']}: {e}")
+    elif via_local and not wake_url:
+        errors.append("ยังไม่ได้ตั้งค่า Colab Notebook URL")
+
+    wake_status = "waking" if dispatched else "failed"
+    wake_detail = (
+        f"ส่งคำสั่งเปิด Colab ผ่าน {', '.join(dispatched)}"
+        if dispatched
+        else ("; ".join(errors) or "ไม่มีช่องทางปลุก Colab (Local PC ออฟไลน์ และไม่ได้ตั้ง Webhook)")
+    )
+    set_setting(f"node_wake_status_{nid}", wake_status)
+    set_setting(f"node_wake_detail_{nid}", wake_detail[:300])
 
     await send_alert_webhook(
         title=f"Colab Auto-Wake: {target['node_name']}",
-        message=f"มีคำขอใช้งานจริง ({reason}) — สั่งปลุก `{target['node_name']}` ผ่าน {', '.join(dispatched) or 'Wake Signal'}",
-        severity="info",
+        message=f"มีคำขอใช้งานจริง ({reason}) — {wake_detail}",
+        severity="info" if dispatched else "warning",
     )
-    return {"triggered": True, "node_id": nid, "node_name": target["node_name"], "dispatched": dispatched, "colab_url": colab_url}
+    return {
+        "triggered": bool(dispatched),
+        "node_id": nid,
+        "node_name": target["node_name"],
+        "dispatched": dispatched,
+        "errors": errors,
+        "wake_status": wake_status,
+        "wake_detail": wake_detail,
+        "colab_url": wake_url,
+    }
 
 
 async def _check_and_sleep_idle_colab_nodes() -> list[dict[str, Any]]:
@@ -847,6 +875,8 @@ def _format_node_public(r: dict[str, Any]) -> dict[str, Any]:
         "last_heartbeat_at": r.get("last_heartbeat_at"),
         "last_activity_at": get_setting(f"node_last_active_{nid}", "") or None,
         "last_wake_at": get_setting(f"node_last_wake_{nid}", "") or None,
+        "wake_status": "" if ws_online else (get_setting(f"node_wake_status_{nid}", "") or ""),
+        "wake_detail": "" if ws_online else (get_setting(f"node_wake_detail_{nid}", "") or ""),
         "is_sleeping": is_sleeping,
         "sleep_reason": sleep_info.get("reason") or "",
         "sleep_at": sleep_info.get("at") or "",
@@ -1380,10 +1410,14 @@ async def node_power_control(node_id: int, payload: NodePowerIn, _: dict[str, An
     if payload.action == "wake":
         res = await _trigger_colab_auto_wake(reason="manual_wake", target_node_id=node_id, force=True)
         return {
-            "ok": True,
+            "ok": bool(res.get("triggered")),
             "action": "wake",
             **res,
-            "message": f"ส่งคำสั่งปลุก {node['node_name']} แล้ว ({', '.join(res.get('dispatched') or ['กำลังรอเชื่อมต่อ'])})" if res.get("triggered") else f"{node['node_name']}: {res.get('reason')}",
+            "message": (
+                f"ส่งคำสั่งปลุก {node['node_name']} แล้ว ({', '.join(res.get('dispatched') or [])}) — กำลังเปิด Colab พร้อม #ai_wake=1"
+                if res.get("triggered")
+                else f"ปลุก {node['node_name']} ไม่สำเร็จ: {res.get('wake_detail') or res.get('reason')}"
+            ),
         }
 
     if payload.action == "restart_ollama":

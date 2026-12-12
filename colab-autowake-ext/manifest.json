@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "AI Gateway — Colab Auto-Wake",
+  "version": "1.0.0",
+  "description": "Auto-runs a Google Colab notebook when opened by AI Gateway (ai.nutthawut.dev) with #ai_wake=1.",
+  "permissions": [],
+  "content_scripts": [
+    {
+      "matches": ["https://colab.research.google.com/drive/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

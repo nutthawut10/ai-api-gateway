@@ -874,6 +874,10 @@ async function loadNodesPage() {
             `เหลือ ~${rh}ชม.${rm}น. (${n.estimated_cutoff_at || '-'})`,
             n.session_percent || 0
           );
+        } else if (n.wake_status === 'waking') {
+          sessionHtml = `<div class="small" style="color:var(--accent-blue);">${esc(n.wake_detail || 'กำลังเปิด Colab...')} (${esc((n.last_wake_at || '').slice(11, 16) || '-')}) — รอ Colab เชื่อมต่อ</div>`;
+        } else if (n.wake_status === 'failed' && n.wake_detail) {
+          sessionHtml = `<div class="small" style="color:var(--ios-red);">ปลุกล่าสุดไม่สำเร็จ: ${esc(n.wake_detail)}</div>`;
         } else if (isSleeping) {
           sessionHtml = `<div class="small" style="color:var(--ios-purple);">พักเครื่องอัตโนมัติ (${esc(n.sleep_reason || 'idle')}) เมื่อ ${esc(n.sleep_at || '-')} — จะปลุกอัตโนมัติเมื่อมีคำขอใช้งาน</div>`;
         } else {
@@ -1218,7 +1222,15 @@ function openWakeWebhookModal() {
         <label>Auto-Wake Webhook URL (ไม่บังคับ — สำหรับสคริปต์/Playwright ภายนอก)</label>
         <input type="url" id="wake-webhook-url" value="${esc(p.auto_wake_webhook_url || '')}" placeholder="https://..." />
       </div>
-      <p class="muted small">เมื่อ Colab ถูกพัก/ปิดอัตโนมัติ และมีคำขอใช้งานจริงเข้ามา ระบบจะยิงสัญญาณปลุก Colab ทันที พร้อมสลับคำขอนั้นไปที่ Groq/Backup ชั่วคราวโดยไม่ให้ระบบล่ม</p>
+      <div class="provider-meta" style="display:block;border-top:1px solid var(--border);padding-top:10px;margin-top:4px;">
+        <div class="small" style="font-weight:600;margin-bottom:4px;">ให้ Colab กด Run All อัตโนมัติเมื่อเปิดจากปุ่ม "ปลุก Colab" (ทำครั้งเดียว)</div>
+        <ol class="muted small" style="margin:0;padding-left:18px;line-height:1.55;">
+          <li>เปิด <code>chrome://extensions</code> ใน Chrome บนเครื่อง Local PC แล้วเปิด <b>Developer mode</b></li>
+          <li>กด <b>Load unpacked</b> แล้วเลือกโฟลเดอร์ <code>ai-gateway\\colab-autowake-ext</code></li>
+          <li>เสร็จแล้ว — เมื่อกด <b>ปลุก Colab</b> ระบบจะเปิดลิงก์พร้อม <code>#ai_wake=1</code> และสั่ง <b>Runtime → Run all</b> ให้อัตโนมัติ</li>
+        </ol>
+      </div>
+      <p class="muted small">ระหว่างรอ Colab ตื่น ระบบจะสลับคำขอไปที่ Groq / Google AI โดยไม่ให้ระบบล่ม</p>
       <button class="btn btn-primary btn-pill" onclick="saveWakeWebhook()">บันทึกการตั้งค่า Wake</button>
     </div>
   `);
@@ -1364,7 +1376,8 @@ async function powerNode(nodeId, action) {
       method: 'POST',
       body: JSON.stringify({ action }),
     });
-    toast(res.message || `Keep-Alive OK (${res.latency_ms || 0}ms)`, 'success');
+    const kind = res.ok === false ? 'warning' : 'success';
+    toast(res.message || `Keep-Alive OK (${res.latency_ms || 0}ms)`, kind);
     loadNodesPage();
   } catch (err) { toast(err.message, 'error'); }
 }
