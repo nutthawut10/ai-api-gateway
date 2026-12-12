@@ -1704,3 +1704,15 @@ input:focus, select:focus, textarea:focus {
   background: var(--text-1); color: var(--bg-card, #fff); border-radius: 8px;
 }
 .chat-gen-vid-wrap { max-width: 520px; }
+.chat-gen-video { display: block; width: 100%; max-height: 420px; background: #000; }
+.chat-gen-img-foot { gap: 6px; }
+.vid-gallery-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px;
+  max-height: 68vh; overflow-y: auto; padding-right: 2px;
+}
+.vid-gallery-card {
+  border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+  background: var(--bg-card); display: flex; flex-direction: column;
+}
+.vid-gallery-player { display: block; width: 100%; max-height: 220px; background: #000; }
+.vid-gallery-meta { padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }

@@ -4177,7 +4177,34 @@ class ChatVideoIn(BaseModel):
     negative_prompt: str = Field(default="", max_length=500)
 
 
-@app.get("/api/media/videos/{filename}")
+@app.get("/api/media/videos")
+def list_generated_videos(user: dict[str, Any] = Depends(get_current_user)):
+    items: list[dict[str, Any]] = []
+    if not VIDEO_DIR.exists():
+        return {"ok": True, "videos": []}
+    prompt_map: dict[str, str] = {}
+    with db_session() as conn:
+        for r in conn.execute(
+            "SELECT request_preview, response_preview FROM request_logs WHERE endpoint='/api/chat/video' AND status_code=200 ORDER BY id DESC LIMIT 100"
+        ).fetchall():
+            resp = str(r["response_preview"] or "")
+            m = re.search(r"/api/media/videos/([A-Za-z0-9_.-]+\.mp4)", resp)
+            if m and m.group(1) not in prompt_map:
+                prompt_map[m.group(1)] = str(r["request_preview"] or "").strip()
+    files = sorted(VIDEO_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for f in files[:60]:
+        st = f.stat()
+        items.append({
+            "filename": f.name,
+            "video_url": f"/api/media/videos/{f.name}",
+            "prompt": prompt_map.get(f.name, ""),
+            "size_kb": round(st.st_size / 1024, 1),
+            "created_at": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+        })
+    return {"ok": True, "videos": items}
+
+
+@app.api_route("/api/media/videos/{filename}", methods=["GET", "HEAD"])
 def serve_generated_video(filename: str):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "", filename)
     if not safe.endswith(".mp4"):
@@ -4185,7 +4212,7 @@ def serve_generated_video(filename: str):
     fpath = (VIDEO_DIR / safe).resolve()
     if not fpath.exists() or fpath.parent != VIDEO_DIR.resolve():
         raise HTTPException(status_code=404, detail="Video not found")
-    return FileResponse(str(fpath), media_type="video/mp4")
+    return FileResponse(str(fpath), media_type="video/mp4", headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=86400"})
 
 
 async def _enhance_video_ad_prompt(raw_prompt: str) -> str:

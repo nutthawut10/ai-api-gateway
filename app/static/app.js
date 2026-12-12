@@ -2263,7 +2263,7 @@ function renderChatStream() {
       ? `<div class="chat-gen-img-wrap"><img src="${m.image_url}" alt="Generated image" class="chat-gen-img" /><div class="chat-gen-img-foot"><a href="${m.image_url}" download="ai-image-${idx}.png" class="btn btn-ghost btn-pill btn-xs">ดาวน์โหลดรูป PNG</a></div></div>`
       : '';
     const vidHtml = m.video_url
-      ? `<div class="chat-gen-img-wrap chat-gen-vid-wrap"><video src="${esc(m.video_url)}" controls playsinline loop muted class="chat-gen-img"></video><div class="chat-gen-img-foot"><a href="${esc(m.video_url)}" download="ai-ad-${idx}.mp4" class="btn btn-ghost btn-pill btn-xs">ดาวน์โหลด MP4</a></div></div>`
+      ? `<div class="chat-gen-img-wrap chat-gen-vid-wrap"><video controls playsinline preload="metadata" loop muted class="chat-gen-video"><source src="${esc(m.video_url)}" type="video/mp4" /></video><div class="chat-gen-img-foot"><a href="${esc(m.video_url)}" target="_blank" rel="noopener" class="btn btn-ghost btn-pill btn-xs">เปิดแท็บใหม่</a><a href="${esc(m.video_url)}" download="ai-ad-${idx}.mp4" class="btn btn-ghost btn-pill btn-xs">ดาวน์โหลด MP4</a></div></div>`
       : '';
     return `
       <div class="chat-msg assistant modern-msg">
@@ -2430,6 +2430,54 @@ async function sendChatMessage(overridePrompt = null) {
     renderChatStream();
     inp?.focus();
   }
+}
+
+async function openVideoGalleryModal() {
+  openModal('คลังวีดีโอโฆษณาที่สร้างแล้ว', '<div class="muted small center" style="padding:1.5rem;">กำลังโหลดรายการวีดีโอ...</div>');
+  try {
+    const res = await api('/api/media/videos');
+    const vids = res.videos || [];
+    if (!vids.length) {
+      openModal('คลังวีดีโอโฆษณาที่สร้างแล้ว', '<div class="muted small center" style="padding:1.5rem;">ยังไม่มีวีดีโอที่สร้าง — ลองพิมพ์ <code>/video ...</code> ในแชท</div>');
+      return;
+    }
+    const html = `
+      <div class="vid-gallery-grid">
+        ${vids.map((v, i) => `
+          <div class="vid-gallery-card">
+            <video controls playsinline preload="metadata" loop muted class="vid-gallery-player">
+              <source src="${esc(v.video_url)}" type="video/mp4" />
+            </video>
+            <div class="vid-gallery-meta">
+              <div class="small" style="font-weight:600;">${esc(v.prompt || v.filename)}</div>
+              <div class="muted small">${esc(v.created_at)} · ${v.size_kb} KB</div>
+              <div class="row-gap" style="margin-top:6px;">
+                <button class="btn btn-ghost btn-pill btn-xs" onclick="insertVideoIntoChat('${esc(v.video_url)}', ${i}, '${esc(v.prompt || '')}')">ส่งเข้าแชท</button>
+                <a href="${esc(v.video_url)}" download="${esc(v.filename)}" class="btn btn-primary btn-pill btn-xs">ดาวน์โหลด MP4</a>
+              </div>
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+    openModal(`คลังวีดีโอโฆษณาที่สร้างแล้ว (${vids.length})`, html);
+  } catch (err) {
+    openModal('คลังวีดีโอโฆษณาที่สร้างแล้ว', `<div class="small" style="color:var(--ios-red);">โหลดไม่สำเร็จ: ${esc(err.message)}</div>`);
+  }
+}
+
+function insertVideoIntoChat(url, idx, promptText) {
+  const thread = getActiveThread();
+  if (!thread) return;
+  thread.messages.push({
+    role: 'assistant',
+    content: promptText ? `**วีดีโอจากคลัง:** ${promptText}` : '**วีดีโอจากคลัง**',
+    video_url: url,
+    meta: 'wan2.1-t2v-1.3b • คลังวีดีโอ',
+  });
+  saveChatThreads();
+  closeModal();
+  renderChatStream();
 }
 
 function regenerateLastReply() {
