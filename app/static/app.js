@@ -262,6 +262,26 @@ async function submitChangePassword(e) {
 }
 
 // ==================== Boot & Navigation ====================
+const VALID_PAGES = ['dashboard', 'chat', 'nodes', 'keys', 'settings', 'guide'];
+
+function resolveInitialPage() {
+  const fromHash = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].trim().toLowerCase();
+  if (VALID_PAGES.includes(fromHash)) return fromHash;
+  try {
+    const saved = (localStorage.getItem('gw_active_page') || '').trim().toLowerCase();
+    if (VALID_PAGES.includes(saved)) return saved;
+  } catch (_) {}
+  return 'dashboard';
+}
+
+window.addEventListener('hashchange', () => {
+  if (!state.user) return;
+  const target = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].trim().toLowerCase();
+  if (VALID_PAGES.includes(target) && target !== state.currentPage) {
+    navigate(target, { fromHash: true });
+  }
+});
+
 async function bootApp() {
   $('auth-view').classList.add('hidden');
   $('app-shell').classList.remove('hidden');
@@ -272,26 +292,31 @@ async function bootApp() {
   const isAdmin = state.user.role === 'admin';
   document.querySelectorAll('.admin-only').forEach(el => el.classList.toggle('hidden', !isAdmin));
   renderCodeSnippet();
-  navigate('dashboard');
+  navigate(resolveInitialPage());
 }
 
-function navigate(page) {
-  state.currentPage = page;
+function navigate(page, opts = {}) {
+  const safePage = VALID_PAGES.includes(page) ? page : 'dashboard';
+  state.currentPage = safePage;
+  try { localStorage.setItem('gw_active_page', safePage); } catch (_) {}
+  if (!opts.fromHash && window.location.hash !== `#${safePage}`) {
+    try { history.replaceState(null, '', `#${safePage}`); } catch (_) {}
+  }
   toggleSidebar(false);
   document.querySelectorAll('.page').forEach(p => p.classList.add('hidden'));
-  $(`page-${page}`).classList.remove('hidden');
-  document.querySelectorAll('.nav-item, .bnav-item').forEach(b => b.classList.toggle('active', b.dataset.page === page));
-  if ($('topbar-page-title')) $('topbar-page-title').textContent = PAGE_TITLES[page] || page;
+  $(`page-${safePage}`).classList.remove('hidden');
+  document.querySelectorAll('.nav-item, .bnav-item').forEach(b => b.classList.toggle('active', b.dataset.page === safePage));
+  if ($('topbar-page-title')) $('topbar-page-title').textContent = PAGE_TITLES[safePage] || safePage;
 
-  if (page === 'dashboard') {
+  if (safePage === 'dashboard') {
     refreshDashboard(false);
     startAutoRefresh();
   } else {
     stopAutoRefresh();
-    if (page === 'chat') { initChatThreads(); loadPlaygroundModels(false); }
-    if (page === 'nodes') loadNodesPage();
-    if (page === 'keys') { loadKeysPage(); renderCodeSnippet(); }
-    if (page === 'settings') loadSettingsPage();
+    if (safePage === 'chat') { initChatThreads(); loadPlaygroundModels(false); }
+    if (safePage === 'nodes') loadNodesPage();
+    if (safePage === 'keys') { loadKeysPage(); renderCodeSnippet(); }
+    if (safePage === 'settings') loadSettingsPage();
   }
 }
 
@@ -1995,12 +2020,29 @@ function renderChatStream() {
   const thread = getActiveThread();
   if (!thread || !thread.messages.length) {
     wrap.innerHTML = `
-      <div style="margin:auto;text-align:center;max-width:460px;padding:2rem 1rem;">
-        <h3 style="margin:0 0 0.4rem;">AI Gateway Chatbot</h3>
-        <p class="muted small" style="margin:0 0 1rem;">คุยกับ Local Ollama หรือ Colab GPU ผ่าน OpenAI-Compatible API — เลือกโมเดลและโหมด Auto / Local / Colab ด้านบน</p>
-        <div class="chip-row" style="justify-content:center;">
-          <button class="model-chip" onclick="$('chat-input').value='อธิบายความต่างระหว่าง REST API และ WebSocket สั้นๆ';sendChatMessage()">REST vs WebSocket</button>
-          <button class="model-chip" onclick="$('chat-input').value='เขียนตัวอย่างโค้ด Python เรียก OpenAI SDK';sendChatMessage()">Python SDK Example</button>
+      <div class="chat-empty-modern">
+        <div class="chat-empty-emblem">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+        </div>
+        <h3 class="chat-empty-title">วันนี้ให้ AI ช่วยอะไรดีครับ?</h3>
+        <p class="muted small chat-empty-sub">เชื่อมต่อผ่าน AI Gateway — สลับอัตโนมัติระหว่าง Groq · Google AI · Colab GPU · Local PC</p>
+        <div class="chat-prompt-grid">
+          <button class="chat-prompt-card" onclick="$('chat-input').value='สรุปความต่างระหว่าง REST API และ WebSocket พร้อมตัวอย่างการใช้งานจริง';sendChatMessage()">
+            <span class="cpc-title">REST vs WebSocket</span>
+            <span class="cpc-desc">เปรียบเทียบข้อดีและกรณีใช้งานจริง</span>
+          </button>
+          <button class="chat-prompt-card" onclick="$('chat-input').value='ช่วยเขียนโค้ด Python เรียก OpenAI SDK ไปที่ https://ai.nutthawut.dev/v1';sendChatMessage()">
+            <span class="cpc-title">ตัวอย่างโค้ด Python</span>
+            <span class="cpc-desc">เรียกใช้ AI Gateway ผ่าน OpenAI SDK</span>
+          </button>
+          <button class="chat-prompt-card" onclick="$('chat-input').value='ช่วยร่างอีเมลสรุปความคืบหน้าโปรเจกต์ให้ผู้บริหารแบบกระชับ สุภาพ';sendChatMessage()">
+            <span class="cpc-title">ร่างอีเมลทำงาน</span>
+            <span class="cpc-desc">สรุปความคืบหน้าให้ผู้บริหาร</span>
+          </button>
+          <button class="chat-prompt-card" onclick="$('chat-input').value='ช่วยวางแผนโครงสร้างฐานข้อมูลสำหรับระบบจองห้องประชุม';sendChatMessage()">
+            <span class="cpc-title">ออกแบบ Database</span>
+            <span class="cpc-desc">วางโครงสร้างตารางและ relation</span>
+          </button>
         </div>
       </div>
     `;
@@ -2008,19 +2050,29 @@ function renderChatStream() {
   }
   wrap.innerHTML = thread.messages.map((m, idx) => {
     const isUser = m.role === 'user';
+    if (isUser) {
+      return `
+        <div class="chat-msg user modern-msg">
+          <div class="chat-msg-body">${esc(m.content)}</div>
+        </div>
+      `;
+    }
     return `
-      <div class="chat-msg ${isUser ? 'user' : 'assistant'}">
-        <div class="chat-msg-body">${isUser ? esc(m.content) : renderMarkdown(m.content)}</div>
-        ${!isUser ? `
-          <div class="chat-msg-foot">
-            <span class="mono tabular">${esc(m.meta || '')}</span>
-            <button class="btn btn-ghost btn-pill btn-xs" onclick="copyChatMessage(${idx})">Copy</button>
-            ${idx === thread.messages.length - 1 ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="regenerateLastReply()">Regenerate</button>` : ''}
+      <div class="chat-msg assistant modern-msg">
+        <div class="chat-msg-row">
+          <div class="chat-ai-avatar" aria-hidden="true">AI</div>
+          <div class="chat-msg-col">
+            <div class="chat-msg-body">${renderMarkdown(m.content)}</div>
+            <div class="chat-msg-foot">
+              <span class="mono tabular">${esc(m.meta || '')}</span>
+              <button class="btn btn-ghost btn-pill btn-xs" onclick="copyChatMessage(${idx})">คัดลอก</button>
+              ${idx === thread.messages.length - 1 ? `<button class="btn btn-ghost btn-pill btn-xs" onclick="regenerateLastReply()">ตอบใหม่</button>` : ''}
+            </div>
           </div>
-        ` : ''}
+        </div>
       </div>
     `;
-  }).join('') + (state.chatSending ? `<div class="chat-msg assistant"><div class="chat-msg-body"><div class="typing-dots"><span></span><span></span><span></span></div></div></div>` : '');
+  }).join('') + (state.chatSending ? `<div class="chat-msg assistant modern-msg"><div class="chat-msg-row"><div class="chat-ai-avatar" aria-hidden="true">AI</div><div class="chat-msg-col"><div class="chat-msg-body"><div class="typing-dots"><span></span><span></span><span></span></div></div></div></div></div>` : '');
   wrap.scrollTop = wrap.scrollHeight;
 }
 

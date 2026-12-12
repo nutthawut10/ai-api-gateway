@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -101,30 +101,39 @@
         </div>
 
         <nav class="sidebar-nav" aria-label="เมนูหลัก">
-          <button class="nav-item active" data-page="dashboard" onclick="navigate('dashboard')">
-            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>
-            <span>Monitor Dashboard</span>
-          </button>
-          <button class="nav-item" data-page="chat" onclick="navigate('chat')">
-            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
-            <span>AI Chatbot</span>
-          </button>
-          <button class="nav-item" data-page="nodes" onclick="navigate('nodes')">
-            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span>
-            <span>Compute &amp; Providers</span>
-          </button>
-          <button class="nav-item" data-page="keys" onclick="navigate('keys')">
-            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/><path d="m16 7 2 2"/></svg></span>
-            <span>API Keys &amp; Quota</span>
-          </button>
-          <button class="nav-item" data-page="settings" onclick="navigate('settings')">
-            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></span>
-            <span>Settings &amp; Admin</span>
-          </button>
-          <button class="nav-item" data-page="guide" onclick="navigate('guide')">
-            <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span>
-            <span>คู่มือการใช้งาน</span>
-          </button>
+          <div class="nav-group">
+            <div class="nav-group-label">Workspace</div>
+            <button class="nav-item" data-page="chat" onclick="navigate('chat')">
+              <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+              <span>AI Chatbot</span>
+            </button>
+            <button class="nav-item active" data-page="dashboard" onclick="navigate('dashboard')">
+              <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>
+              <span>Monitor Dashboard</span>
+            </button>
+          </div>
+          <div class="nav-group">
+            <div class="nav-group-label">Infrastructure</div>
+            <button class="nav-item" data-page="nodes" onclick="navigate('nodes')">
+              <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span>
+              <span>Compute &amp; Providers</span>
+            </button>
+            <button class="nav-item" data-page="keys" onclick="navigate('keys')">
+              <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/><path d="m16 7 2 2"/></svg></span>
+              <span>API Keys &amp; Quota</span>
+            </button>
+          </div>
+          <div class="nav-group">
+            <div class="nav-group-label">System</div>
+            <button class="nav-item" data-page="settings" onclick="navigate('settings')">
+              <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></span>
+              <span>Settings &amp; Admin</span>
+            </button>
+            <button class="nav-item" data-page="guide" onclick="navigate('guide')">
+              <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg></span>
+              <span>คู่มือการใช้งาน</span>
+            </button>
+          </div>
         </nav>
       </div>
 
@@ -434,15 +443,17 @@
 
               <!-- Floating Pill Composer -->
               <div class="chat-composer-wrap">
-                <div class="chat-composer">
+                <div class="chat-composer modern-composer">
                   <input type="file" id="chat-ocr-file" accept="image/*,.pdf" class="hidden" onchange="handleChatOcrAttach(this)" />
-                  <button class="icon-btn" onclick="$('chat-ocr-file').click()" title="แนบรูป/PDF เพื่อสกัด OCR" aria-label="แนบไฟล์ OCR">
+                  <button class="icon-btn composer-attach" onclick="$('chat-ocr-file').click()" title="แนบรูป/PDF เพื่อสกัด OCR" aria-label="แนบไฟล์ OCR">
                     <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                   </button>
-                  <textarea id="chat-input" class="chat-input" rows="1" placeholder="พิมพ์ข้อความถาม AI... (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)" oninput="autoGrowChatInput(this)" onkeydown="onChatInputKeydown(event)"></textarea>
-                  <button class="btn btn-primary btn-pill btn-sm" id="chat-send-btn" onclick="sendChatMessage()">ส่ง</button>
+                  <textarea id="chat-input" class="chat-input" rows="1" placeholder="ถามอะไรก็ได้... (Enter ส่ง, Shift+Enter ขึ้นบรรทัดใหม่)" oninput="autoGrowChatInput(this)" onkeydown="onChatInputKeydown(event)"></textarea>
+                  <button class="chat-send-circle" id="chat-send-btn" onclick="sendChatMessage()" aria-label="ส่งข้อความ" title="ส่งข้อความ">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+                  </button>
                 </div>
-                <div class="chat-composer-foot muted small tabular" id="chat-status-foot">พร้อมคุยกับ AI Gateway</div>
+                <div class="chat-composer-foot muted small tabular" id="chat-status-foot">พร้อมใช้งาน · รองรับ Groq · Google AI · Colab · Local</div>
               </div>
             </div>
           </div>
@@ -740,6 +751,6 @@ print(res.choices[0].message.content)</code></pre>
     </div>
   </div>
 
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>
