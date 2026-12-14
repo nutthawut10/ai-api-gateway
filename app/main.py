@@ -556,6 +556,7 @@ class TestWebhookIn(BaseModel):
 
 # ==================== Health & App Monitor ====================
 @app.get("/api/health")
+@app.get("/health", include_in_schema=False)
 def health_check():
     db_ok = False
     try:
@@ -4181,7 +4182,7 @@ class ChatVideoIn(BaseModel):
     num_frames: int = Field(default=33, ge=17, le=81)
     num_steps: int = Field(default=24, ge=12, le=40)
     enhance_prompt: bool = True
-    target_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab)$")
+    target_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab|split)$")
     negative_prompt: str = Field(default="", max_length=500)
 
 
@@ -4212,7 +4213,7 @@ def list_generated_videos(user: dict[str, Any] = Depends(get_current_user)):
     return {"ok": True, "videos": items}
 
 
-@app.api_route("/api/media/videos/{filename}", methods=["GET", "HEAD"])
+@app.api_route("/api/media/videos/{filename}", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_generated_video(filename: str):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "", filename)
     if not safe.endswith((".mp4", ".png")):
@@ -4399,7 +4400,7 @@ class DramaPipelineIn(BaseModel):
     num_frames: int = Field(default=49, ge=17, le=81)
     num_steps: int = Field(default=28, ge=12, le=40)
     enhance_prompt: bool = True
-    target_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab)$")
+    target_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab|split)$")
     stage_keyframe: bool = True
     stage_video: bool = True
     stage_lipsync: bool = False
@@ -4892,11 +4893,12 @@ def _find_online_drama_node(prefer_backend: Optional[str] = None) -> Optional[di
         return vast_online[0] if vast_online else None
     if pref == "colab":
         return colab_vid_online[0] if colab_vid_online else None
+    # "split" and "auto": prefer Vast primary, fallback to Colab helper
     return (vast_online or colab_vid_online or [None])[0]
 
 
 class ComputeBackendIn(BaseModel):
-    video_compute_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab)$")
+    video_compute_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab|split)$")
     vast_auto_stop_enabled: Optional[bool] = None
     vast_auto_stop_minutes: Optional[int] = Field(default=None, ge=5, le=720)
 
@@ -5010,9 +5012,42 @@ async def v1_vast_status(request: Request, response: Response):
     response.headers["Access-Control-Allow-Origin"] = request.headers.get("origin") or "*"
     resolve_gateway_caller(request)
     cfg = _get_vast_config()
-    online_node = _find_online_drama_node()
+    with db_session() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()]
+    vast_online_list = [r for r in rows if str(r.get("node_type") or "") == "vast" and node_ws_registry.is_online(int(r["id"]))]
+    colab_online_list = [
+        r for r in rows
+        if str(r.get("node_type") or "colab") == "colab"
+        and ("video" in str(r.get("node_name") or "").lower() or any(k in str(r.get("supported_models") or "").lower() for k in ("wan", "ltx", "video")))
+        and node_ws_registry.is_online(int(r["id"]))
+    ]
+    vast_node = vast_online_list[0] if vast_online_list else None
+    colab_node = colab_online_list[0] if colab_online_list else None
+    online_node = vast_node or colab_node
+    cluster_nodes = []
+    for r in (vast_online_list + colab_online_list):
+        cluster_nodes.append({
+            "id": int(r["id"]),
+            "node_name": r.get("node_name"),
+            "node_type": r.get("node_type") or "colab",
+            "gpu_name": r.get("gpu_name") or "",
+            "vram_used_mb": int(r.get("vram_used_mb") or 0),
+            "vram_total_mb": int(r.get("vram_total_mb") or 0),
+            "online": True,
+        })
     cheapest = None
+    balance_usd = None
+    instances: list[dict[str, Any]] = []
     if cfg["api_key"]:
+        try:
+            u_info = await _vast.get_user_info(cfg["api_key"])
+            balance_usd = round(float(u_info.get("credit") or u_info.get("balance") or 0.0), 4)
+        except Exception:
+            pass
+        try:
+            instances = await _vast.list_instances(cfg["api_key"])
+        except Exception:
+            pass
         try:
             offers = await _vast.search_offers(
                 cfg["api_key"], gpu_name=cfg["default_gpu"],
@@ -5023,12 +5058,54 @@ async def v1_vast_status(request: Request, response: Response):
             pass
     return {
         "ok": True,
+        "configured": bool(cfg["api_key"]),
+        "vast_online": bool(vast_node),
+        "vast_node": vast_node["node_name"] if vast_node else None,
+        "vast_gpu": vast_node.get("gpu_name") if vast_node else None,
+        "colab_online": bool(colab_node),
+        "colab_node": colab_node["node_name"] if colab_node else None,
+        "colab_gpu": colab_node.get("gpu_name") if colab_node else None,
+        "cluster_nodes": cluster_nodes,
+        "usd_thb_rate": 34.5,
+        "balance_usd": balance_usd,
+        "target_gpu": cfg["default_gpu"],
+        "cheapest_offer": cheapest,
+        "instances": instances,
+        # Legacy compatibility fields
         "drama_gpu_online": bool(online_node),
         "active_node": online_node["node_name"] if online_node else None,
         "gpu_name": online_node.get("gpu_name") if online_node else None,
-        "target_gpu": cfg["default_gpu"],
-        "cheapest_offer": cheapest,
     }
+
+
+@app.post("/v1/vast/launch-cheapest")
+async def v1_vast_launch_cheapest(request: Request):
+    caller = resolve_gateway_caller(request)
+    raw = await request.body()
+    body = json.loads(raw) if raw else {}
+    gpu = str((body or {}).get("gpu_name") or (body or {}).get("gpu") or "").strip() or None
+    mode = str((body or {}).get("mode") or "cheapest").strip()
+    if mode not in ("cheapest", "best_value"):
+        mode = "cheapest"
+    payload = VastLaunchCheapestIn(
+        gpu=gpu,
+        mode=mode,
+        min_reliability=float((body or {}).get("min_reliability") or 92.0),
+        disk_gb=(int(body["disk_gb"]) if (body or {}).get("disk_gb") else None),
+        dry_run=bool((body or {}).get("dry_run", False)),
+    )
+    return await launch_vast_cheapest(payload, {"id": caller.get("user_id") or 1, "role": "admin"})
+
+
+@app.post("/v1/vast/instances/{instance_id}/action")
+async def v1_vast_instance_action(instance_id: int, request: Request):
+    caller = resolve_gateway_caller(request)
+    raw = await request.body()
+    body = json.loads(raw) if raw else {}
+    act = str((body or {}).get("action") or "").strip().lower()
+    if act not in ("start", "stop", "destroy"):
+        raise HTTPException(status_code=400, detail="action must be start, stop, or destroy")
+    return await control_vast_instance(instance_id, VastActionIn(action=act), {"id": caller.get("user_id") or 1, "role": "admin"})
 
 
 @app.get("/v1/drama/jobs")
@@ -5093,6 +5170,836 @@ async def v1_drama_pipeline(payload: DramaPipelineIn, request: Request):
     done_job = await _execute_drama_job(job_rec, target, payload, caller.get("user_id"), get_client_ip(request), base_url)
     sc = 200 if done_job.get("status") == "done" else 502
     return JSONResponse(status_code=sc, content={"ok": sc == 200, "job": done_job}, headers=cors)
+
+
+
+
+# ==================== Restored & Upgraded /v1/ Drama Studio Endpoints ====================
+_V1_VIDEO_JOBS_FILE = BASE_DIR / "data" / "v1_video_jobs.json"
+
+
+def _load_v1_video_jobs() -> dict[str, dict[str, Any]]:
+    try:
+        if _V1_VIDEO_JOBS_FILE.exists():
+            data = json.loads(_V1_VIDEO_JOBS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_v1_video_jobs() -> None:
+    try:
+        items = sorted(_V1_VIDEO_JOBS.items(), key=lambda kv: kv[1].get("created_at") or 0, reverse=True)[:200]
+        trimmed = dict(items)
+        tmp = _V1_VIDEO_JOBS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(trimmed, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(_V1_VIDEO_JOBS_FILE)
+    except Exception:
+        pass
+
+
+_V1_VIDEO_JOBS: dict[str, dict[str, Any]] = _load_v1_video_jobs()
+
+
+def _find_video_nodes(prefer_backend: Optional[str] = None) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Return (all_gpu_video_nodes, preferred_online_node) respecting target_backend (vast|colab|split|auto)."""
+    pref = (prefer_backend or "").strip().lower()
+    with db_session() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM colab_nodes WHERE COALESCE(node_type,'colab')!='local' ORDER BY priority ASC, id ASC"
+        ).fetchall()]
+    colab_nodes = [
+        r for r in rows
+        if str(r.get("node_type") or "colab") == "colab"
+        and (
+            "video" in str(r.get("node_name") or "").lower()
+            or any(k in str(r.get("supported_models") or "").lower() for k in ("wan", "ltx", "video"))
+        )
+    ]
+    vast_nodes = [r for r in rows if str(r.get("node_type") or "") == "vast"]
+    colab_online = [r for r in colab_nodes if node_ws_registry.is_online(int(r["id"]))]
+    vast_online = [r for r in vast_nodes if node_ws_registry.is_online(int(r["id"]))]
+
+    if pref == "vast":
+        return (vast_nodes + colab_nodes), (vast_online[0] if vast_online else None)
+    if pref == "colab":
+        return (colab_nodes + vast_nodes), (colab_online[0] if colab_online else None)
+    if pref == "split":
+        return (vast_nodes + colab_nodes), ((vast_online or colab_online or [None])[0])
+    return (colab_nodes + vast_nodes), ((vast_online or colab_online or [None])[0])
+
+
+def _ordered_online_gpu_nodes(target_backend: str = "auto") -> list[dict[str, Any]]:
+    """Return online GPU nodes ordered by preference for failover."""
+    pref = (target_backend or "auto").strip().lower()
+    with db_session() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM colab_nodes WHERE COALESCE(node_type,'colab')!='local' ORDER BY priority ASC, id ASC"
+        ).fetchall()]
+    vast_on = [r for r in rows if str(r.get("node_type") or "") == "vast" and node_ws_registry.is_online(int(r["id"]))]
+    colab_on = [
+        r for r in rows
+        if str(r.get("node_type") or "colab") == "colab"
+        and ("video" in str(r.get("node_name") or "").lower() or any(k in str(r.get("supported_models") or "").lower() for k in ("wan", "ltx", "video")))
+        and node_ws_registry.is_online(int(r["id"]))
+    ]
+    if pref == "vast":
+        return vast_on + colab_on
+    if pref == "colab":
+        return colab_on + vast_on
+    return vast_on + colab_on
+
+
+def _pcm16_to_wav(pcm_bytes: bytes, sample_rate: int = 24000, channels: int = 1) -> bytes:
+    import io as _io
+    import wave as _wave
+    buf = _io.BytesIO()
+    with _wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+async def _call_elevenlabs_tts(text: str, model_id: str, voice_id: str, api_key: str) -> tuple[bytes, str]:
+    vid = (voice_id or "").strip()
+    if not vid or len(vid) < 12 or " " in vid:
+        vid = "21m00Tcm4TlvDq8ikWAM"
+    mid = "eleven_flash_v2_5" if "flash" in (model_id or "").lower() else "eleven_multilingual_v2"
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{vid}"
+    headers = {"xi-api-key": api_key.strip(), "Accept": "audio/mpeg", "Content-Type": "application/json"}
+    body = {"text": text[:2500], "model_id": mid, "voice_settings": {"stability": 0.45, "similarity_boost": 0.78}}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=12.0)) as client:
+        r = await client.post(url, headers=headers, json=body)
+        if r.status_code >= 400 or not r.content:
+            raise RuntimeError(f"ElevenLabs HTTP {r.status_code}: {r.text[:200]}")
+        return r.content, mid
+
+
+async def _call_gemini_tts(text: str, model_id: str, voice_name: str, style_hint: str, api_key: str) -> tuple[bytes, str]:
+    mid = "gemini-2.5-pro-preview-tts" if "pro" in (model_id or "").lower() else "gemini-2.5-flash-preview-tts"
+    allowed_voices = {"Kore", "Aoede", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Zephyr"}
+    vname = voice_name if voice_name in allowed_voices else "Kore"
+    prompt_txt = f"{style_hint.strip()}: {text}" if style_hint.strip() else text
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent?key={api_key.strip()}"
+    body = {
+        "contents": [{"parts": [{"text": prompt_txt[:2000]}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": vname}}},
+        },
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=12.0)) as client:
+        r = await client.post(url, json=body)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Gemini TTS HTTP {r.status_code}: {r.text[:250]}")
+        data = r.json()
+    parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+    for p in parts:
+        inline = p.get("inlineData") or {}
+        b64 = inline.get("data") or ""
+        if b64:
+            raw = base64.b64decode(b64)
+            mime = str(inline.get("mimeType") or "").lower()
+            if "wav" in mime or raw[:4] == b"RIFF":
+                return raw, mid
+            sr = 24000
+            m_sr = re.search(r"rate=(\d+)", mime)
+            if m_sr:
+                sr = int(m_sr.group(1))
+            return _pcm16_to_wav(raw, sample_rate=sr, channels=1), mid
+    raise RuntimeError("Gemini TTS returned no audio data")
+
+
+async def _call_gemini_storyboard_image(prompt: str, aspect_ratio: str, model_id: str, api_key: str) -> tuple[str, str]:
+    mid = model_id if model_id in ("gemini-2.5-flash-image", "gemini-3.1-flash-image", "gemini-3-pro-image") else "gemini-2.5-flash-image"
+    ar_hint = " Vertical 9:16 portrait frame." if aspect_ratio == "9:16" else (" Widescreen 16:9 frame." if aspect_ratio == "16:9" else "")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent?key={api_key.strip()}"
+    body = {
+        "contents": [{"parts": [{"text": (prompt + ar_hint)[:1800]}]}],
+        "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=12.0)) as client:
+        r = await client.post(url, json=body)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Gemini Image HTTP {r.status_code}: {r.text[:250]}")
+        data = r.json()
+    parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+    for p in parts:
+        inline = p.get("inlineData") or {}
+        if inline.get("data"):
+            return str(inline["data"]), f"gemini:{mid}"
+    raise RuntimeError("Gemini Image returned no image data")
+
+
+@app.post("/v1/audio/speech")
+async def v1_audio_speech(request: Request):
+    """Multi-engine TTS: ElevenLabs (v2/Flash v2.5), Gemini 2.5 Pro/Flash TTS, Vast Qwen3-TTS, Colab F5-TTS/MMS-TTS."""
+    import os as _os
+    caller = resolve_gateway_caller(request, required_scope=None)
+    body = await request.json()
+    text = str((body or {}).get("input") or (body or {}).get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="input is required")
+    voice = str((body or {}).get("voice") or "").strip()
+    provider = str((body or {}).get("provider") or "").strip().lower()
+    model_req = str((body or {}).get("model") or "").strip().lower()
+    target_backend = str((body or {}).get("target_backend") or "auto").strip().lower()
+    language = str((body or {}).get("language") or ("en" if voice.lower().startswith("en") else "th"))
+    style_hint = str((body or {}).get("style_hint") or "")[:160]
+    try:
+        speed = float((body or {}).get("speed") or 1.0)
+    except (TypeError, ValueError):
+        speed = 1.0
+
+    t0 = time.perf_counter()
+    errors: list[str] = []
+
+    want_eleven = (
+        provider in ("elevenlabs", "elevenlabs_v2", "elevenlabs_flash")
+        or model_req.startswith("eleven_")
+        or model_req.startswith("elevenlabs")
+    )
+    if want_eleven:
+        el_key = (
+            request.headers.get("x-elevenlabs-key")
+            or get_setting("elevenlabs_api_key", "")
+            or _os.environ.get("ELEVENLABS_API_KEY", "")
+        ).strip()
+        if el_key:
+            try:
+                audio_bytes, used_m = await _call_elevenlabs_tts(text, model_req or provider, voice, el_key)
+                lat = round((time.perf_counter() - t0) * 1000.0, 1)
+                log_gateway_request(
+                    api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
+                    endpoint="/v1/audio/speech", model_name=used_m, status_code=200,
+                    latency_ms=lat, request_preview=text[:300], response_preview=f"{len(audio_bytes)}B mp3",
+                    client_ip=get_client_ip(request),
+                )
+                return Response(
+                    content=audio_bytes, media_type="audio/mpeg",
+                    headers={"X-TTS-Model": used_m, "X-TTS-Node": "elevenlabs-cloud"},
+                )
+            except Exception as exc:
+                errors.append(f"elevenlabs: {str(exc)[:180]}")
+        else:
+            errors.append("elevenlabs: api key not configured (falling back)")
+
+    gem_cfg = _get_gemini_config()
+    want_gemini = provider in ("gemini", "gemini_pro", "google") or "gemini" in model_req
+    if want_gemini and gem_cfg["api_key"]:
+        try:
+            wav_bytes, used_m = await _call_gemini_tts(text, model_req or provider, voice, style_hint, gem_cfg["api_key"])
+            lat = round((time.perf_counter() - t0) * 1000.0, 1)
+            log_gateway_request(
+                api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
+                endpoint="/v1/audio/speech", model_name=used_m, status_code=200,
+                latency_ms=lat, request_preview=text[:300], response_preview=f"{len(wav_bytes)}B wav",
+                client_ip=get_client_ip(request),
+            )
+            return Response(
+                content=wav_bytes, media_type="audio/wav",
+                headers={"X-TTS-Model": used_m, "X-TTS-Node": "gemini-cloud"},
+            )
+        except Exception as exc:
+            errors.append(f"gemini-tts: {str(exc)[:180]}")
+
+    pref = "vast" if (target_backend == "vast" or "qwen" in model_req or provider == "qwen3_vast") else "colab"
+    for node in _ordered_online_gpu_nodes(pref):
+        try:
+            res = await node_ws_registry.call(
+                int(node["id"]), "synthesize_speech",
+                {
+                    "text": text[:1500],
+                    "language": language,
+                    "speed": speed,
+                    "model": model_req or provider,
+                    "emotion": str((body or {}).get("emotion") or "neutral")[:32],
+                    "ref_text": str((body or {}).get("ref_text") or "")[:400],
+                    "reference_audio_base64": str((body or {}).get("reference_audio_base64") or ""),
+                }, timeout=300.0,
+            )
+            b64 = str((res or {}).get("audio_base64") or "")
+            if b64:
+                lat = round((time.perf_counter() - t0) * 1000.0, 1)
+                used_m = str((res or {}).get("model") or "f5-tts-thai")
+                log_gateway_request(
+                    api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=int(node["id"]),
+                    endpoint="/v1/audio/speech", model_name=used_m, status_code=200,
+                    latency_ms=lat, request_preview=text[:300], response_preview=f"{(res or {}).get('duration_s')}s wav",
+                    client_ip=get_client_ip(request),
+                )
+                return Response(
+                    content=base64.b64decode(b64), media_type="audio/wav",
+                    headers={
+                        "X-TTS-Model": used_m,
+                        "X-TTS-Duration": str((res or {}).get("duration_s") or ""),
+                        "X-TTS-Node": str(node["node_name"]),
+                    },
+                )
+        except Exception as exc:
+            errors.append(f"{node.get('node_name')}: {str(exc)[:160]}")
+
+    if not want_gemini and gem_cfg["api_key"]:
+        try:
+            wav_bytes, used_m = await _call_gemini_tts(text, "gemini-2.5-flash-preview-tts", voice, style_hint, gem_cfg["api_key"])
+            lat = round((time.perf_counter() - t0) * 1000.0, 1)
+            log_gateway_request(
+                api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
+                endpoint="/v1/audio/speech", model_name=used_m, status_code=200,
+                latency_ms=lat, request_preview=text[:300], response_preview=f"{len(wav_bytes)}B wav (fallback)",
+                client_ip=get_client_ip(request),
+            )
+            return Response(
+                content=wav_bytes, media_type="audio/wav",
+                headers={"X-TTS-Model": used_m, "X-TTS-Node": "gemini-cloud-fallback"},
+            )
+        except Exception as exc:
+            errors.append(f"gemini-fallback: {str(exc)[:160]}")
+
+    lat = round((time.perf_counter() - t0) * 1000.0, 1)
+    detail = "; ".join(errors) or "No TTS backend online"
+    log_gateway_request(
+        api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
+        endpoint="/v1/audio/speech", model_name=model_req or "tts", status_code=503,
+        latency_ms=lat, request_preview=text[:300], error_message=detail[:500],
+        client_ip=get_client_ip(request),
+    )
+    raise HTTPException(status_code=503, detail=f"TTS unavailable: {detail[:350]}")
+
+
+@app.get("/v1/videos/status")
+async def v1_videos_status(request: Request):
+    resolve_gateway_caller(request, required_scope=None)
+    colab_nodes, colab_online = _find_video_nodes(prefer_backend="colab")
+    _, vast_online = _find_video_nodes(prefer_backend="vast")
+    node = colab_online or (colab_nodes[0] if colab_nodes else None)
+    nid = int(node["id"]) if node else None
+    is_on = colab_online is not None
+    gpu_info = str((node.get("gpu_name") or node.get("gpu_info") or "") if node else "")
+    vram_used = int((node.get("vram_used_mb") if node and node.get("vram_used_mb") is not None else (node.get("ram_used_mb") if node else 0)) or 0)
+    vram_total = int((node.get("vram_total_mb") if node and node.get("vram_total_mb") is not None else (node.get("ram_total_mb") if node else 0)) or 0)
+    gpu_upper = gpu_info.upper()
+    if vram_total >= 36000 or "A100" in gpu_upper:
+        gpu_tier = "A100"
+    elif vram_total >= 18000 or "L4" in gpu_upper:
+        gpu_tier = "L4"
+    elif "T4" in gpu_upper:
+        gpu_tier = "T4"
+    elif vram_total > 0 or (gpu_info and "CPU" not in gpu_upper):
+        gpu_tier = "GPU"
+    else:
+        gpu_tier = "CPU"
+    worker_version = str((node.get("worker_version") if node else "") or "4.1.0-l4-safe")
+    return {
+        "online": is_on,
+        "node_id": nid,
+        "node_name": node["node_name"] if node else None,
+        "status": ("ONLINE" if is_on else str(node.get("status") or "OFFLINE")) if node else "MISSING",
+        "gpu_info": gpu_info,
+        "gpu_tier": gpu_tier,
+        "worker_version": worker_version,
+        "vram_used_mb": vram_used,
+        "vram_total_mb": vram_total,
+        "latency_ms": float((node.get("latency_ms") if node and node.get("latency_ms") is not None else (node.get("last_latency_ms") if node else 0)) or 0),
+        "uptime_seconds": int(node.get("uptime_seconds") or 0) if node else 0,
+        "colab_notebook_url": str(node.get("colab_notebook_url") or "") if node else "",
+        "wake_status": "" if is_on else (get_setting(f"node_wake_status_{nid}", "") if nid else ""),
+        "wake_detail": "" if is_on else (get_setting(f"node_wake_detail_{nid}", "") if nid else ""),
+        "vast_online": vast_online is not None,
+        "vast_node": vast_online["node_name"] if vast_online else None,
+        "vast_gpu": (vast_online.get("gpu_name") or "") if vast_online else "",
+        "models": ["ltx-2.5-22b", "wan2.2-i2v-14b", "wan2.1-i2v-14b-720p", "wan2.1-i2v-14b-480p", "wan2.1-t2v-1.3b", "ltx-video-i2v", "f5-tts-thai", "mms-tts"],
+        "queued_jobs": sum(1 for j in _V1_VIDEO_JOBS.values() if j.get("status") in {"queued", "running"}),
+        "cancelled_jobs": sum(1 for j in _V1_VIDEO_JOBS.values() if j.get("status") == "cancelled"),
+        "recent_cancelled": [
+            {"id": j.get("id"), "cancelled_at": j.get("cancelled_at")}
+            for j in sorted(_V1_VIDEO_JOBS.values(), key=lambda x: x.get("cancelled_at") or 0, reverse=True)
+            if j.get("status") == "cancelled"
+        ][:10],
+    }
+
+
+@app.post("/v1/videos/node/start")
+async def v1_videos_node_start(request: Request):
+    resolve_gateway_caller(request, required_scope=None)
+    video_nodes, online_node = _find_video_nodes(prefer_backend="colab")
+    node = online_node or (video_nodes[0] if video_nodes else None)
+    if not node:
+        raise HTTPException(status_code=404, detail="ไม่พบเครื่อง Colab Video Node")
+    nid = int(node["id"])
+    set_setting(f"node_sleep_{nid}", "")
+    set_setting(f"node_sleep_block_until_{nid}", "")
+    with db_session() as conn:
+        conn.execute("UPDATE colab_nodes SET status=? WHERE id=?", ("ONLINE" if online_node else "OFFLINE", nid))
+    if online_node:
+        return {"ok": True, "action": "start", "online": True, "node_name": node["node_name"], "message": f"{node['node_name']} ออนไลน์พร้อมใช้งานอยู่แล้ว"}
+    res = await _trigger_colab_auto_wake(reason="drama_studio", target_node_id=nid, force=True)
+    return {
+        **res,
+        "ok": True,
+        "action": "start",
+        "online": False,
+        "node_name": node["node_name"],
+        "message": (
+            f"ส่งคำสั่งปลุก {node['node_name']} แล้ว กำลังเปิด Colab อัตโนมัติ"
+            if res.get("triggered")
+            else f"ปลดโหมดพักแล้ว กรุณาเปิด Colab ด้วยตัวเอง ({res.get('wake_detail') or res.get('reason') or 'auto-wake unavailable'})"
+        ),
+    }
+
+
+@app.post("/v1/videos/node/stop")
+async def v1_videos_node_stop(request: Request):
+    resolve_gateway_caller(request, required_scope=None)
+    video_nodes, online_node = _find_video_nodes(prefer_backend="colab")
+    node = online_node or (video_nodes[0] if video_nodes else None)
+    if not node:
+        raise HTTPException(status_code=404, detail="ไม่พบเครื่อง Colab Video Node")
+    res = await _sleep_colab_node(node, reason="drama_studio")
+    return {
+        **res,
+        "ok": True,
+        "action": "stop",
+        "online": False,
+        "node_name": node["node_name"],
+        "message": f"สั่งพัก/ปิดเครื่อง {node['node_name']} แล้ว" + (" (หยุด Colab & ตัดการเชื่อมต่อแล้ว)" if res.get("stopped_remote") else ""),
+    }
+
+
+@app.post("/v1/videos/node/free-gpu")
+async def v1_videos_node_free_gpu(request: Request):
+    resolve_gateway_caller(request, required_scope=None)
+    _, online_node = _find_video_nodes(prefer_backend="colab")
+    if not online_node:
+        _, online_node = _find_video_nodes(prefer_backend="vast")
+    if not online_node:
+        raise HTTPException(status_code=503, detail="GPU video node is offline")
+    nid = int(online_node["id"])
+    try:
+        res = await node_ws_registry.call(nid, "free_gpu", {}, timeout=20.0)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"free_gpu failed: {str(exc)[:300]}")
+    return {
+        "ok": bool((res or {}).get("ok", True)),
+        "node_id": nid,
+        "node_name": online_node["node_name"],
+        "gpu_name": str((res or {}).get("gpu_name") or online_node.get("gpu_name") or ""),
+        "vram_used_mb": int((res or {}).get("vram_used_mb") or 0),
+        "vram_total_mb": int((res or {}).get("vram_total_mb") or 0),
+    }
+
+
+@app.post("/v1/images/storyboard")
+async def v1_images_storyboard(request: Request):
+    """Storyboard / Character Portrait Gen: supports Vast FLUX, Colab SDXL-Turbo, and AI Gateway Gemini Image."""
+    caller = resolve_gateway_caller(request, required_scope=None)
+    body = await request.json()
+    prompt = str((body or {}).get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt is required")
+    aspect_ratio = str((body or {}).get("aspect_ratio") or "9:16").strip()
+    seed = (body or {}).get("seed")
+    target_backend = str((body or {}).get("target_backend") or "auto").strip().lower()
+    image_target = str((body or {}).get("image_target") or (body or {}).get("model") or "").strip().lower()
+    gem_cfg = _get_gemini_config()
+    t0 = time.perf_counter()
+    errors: list[str] = []
+
+    want_gemini = image_target in ("gateway_imagen", "imagen", "gemini") or "gemini" in image_target or target_backend == "gemini"
+    if want_gemini and gem_cfg["api_key"]:
+        try:
+            img_b64, model_name = await _call_gemini_storyboard_image(prompt, aspect_ratio, image_target, gem_cfg["api_key"])
+            lat = round((time.perf_counter() - t0) * 1000.0, 1)
+            log_gateway_request(
+                api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
+                endpoint="/v1/images/storyboard", model_name=model_name, status_code=200,
+                latency_ms=lat, request_preview=prompt[:300], response_preview="storyboard gemini png",
+                client_ip=get_client_ip(request),
+            )
+            return {"ok": True, "image_base64": img_b64, "model": model_name, "backend": "gemini", "latency_ms": lat}
+        except Exception as exc:
+            errors.append(f"gemini-image: {str(exc)[:180]}")
+
+    pref = "colab" if (target_backend == "colab" or image_target == "colab_gpu") else (
+        "vast" if (target_backend == "vast" or image_target.startswith("vast_")) else target_backend
+    )
+    for node in _ordered_online_gpu_nodes(pref):
+        nid = int(node["id"])
+        try:
+            res = await node_ws_registry.call(
+                nid,
+                "generate_storyboard_image",
+                {"prompt": prompt[:1000], "aspect_ratio": aspect_ratio, "seed": seed, "image_target": image_target},
+                timeout=180.0,
+            )
+            img_b64 = str((res or {}).get("image_base64") or "")
+            if img_b64:
+                lat = round((time.perf_counter() - t0) * 1000.0, 1)
+                model_name = str((res or {}).get("model") or "stabilityai/sdxl-turbo")
+                log_gateway_request(
+                    api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=nid,
+                    endpoint="/v1/images/storyboard", model_name=model_name, status_code=200,
+                    latency_ms=lat, request_preview=prompt[:300], response_preview="storyboard png",
+                    client_ip=get_client_ip(request),
+                )
+                return {"ok": True, "image_base64": img_b64, "model": model_name, "node_name": node["node_name"], "latency_ms": lat}
+        except Exception as exc:
+            errors.append(f"{node.get('node_name')}: {str(exc)[:160]}")
+
+    if not want_gemini and gem_cfg["api_key"]:
+        try:
+            img_b64, model_name = await _call_gemini_storyboard_image(prompt, aspect_ratio, "gemini-2.5-flash-image", gem_cfg["api_key"])
+            lat = round((time.perf_counter() - t0) * 1000.0, 1)
+            log_gateway_request(
+                api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
+                endpoint="/v1/images/storyboard", model_name=model_name, status_code=200,
+                latency_ms=lat, request_preview=prompt[:300], response_preview="storyboard gemini fallback",
+                client_ip=get_client_ip(request),
+            )
+            return {"ok": True, "image_base64": img_b64, "model": model_name, "backend": "gemini-fallback", "latency_ms": lat}
+        except Exception as exc:
+            errors.append(f"gemini-fallback: {str(exc)[:160]}")
+
+    lat = round((time.perf_counter() - t0) * 1000.0, 1)
+    detail = "; ".join(errors) or "No image backend online"
+    log_gateway_request(
+        api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
+        endpoint="/v1/images/storyboard", model_name=image_target or "sdxl-turbo", status_code=503,
+        latency_ms=lat, request_preview=prompt[:300], error_message=detail[:500],
+        client_ip=get_client_ip(request),
+    )
+    raise HTTPException(status_code=503, detail=f"Storyboard image failed: {detail[:350]}")
+
+
+@app.post("/v1/videos/lip-sync")
+async def v1_videos_lip_sync(request: Request):
+    caller = resolve_gateway_caller(request, required_scope=None)
+    body = await request.json()
+    video_b64 = str((body or {}).get("video_base64") or "").strip()
+    audio_b64 = str((body or {}).get("audio_base64") or "").strip()
+    if not video_b64 or not audio_b64:
+        raise HTTPException(status_code=400, detail="video_base64 and audio_base64 are required")
+    target_backend = str((body or {}).get("target_backend") or "auto").strip().lower()
+    engine = str((body or {}).get("engine") or "latentsync").strip().lower()
+    nodes = _ordered_online_gpu_nodes(target_backend)
+    if not nodes:
+        raise HTTPException(status_code=503, detail="No GPU node online for lip-sync")
+    t0 = time.perf_counter()
+    last_err = ""
+    for node in nodes:
+        nid = int(node["id"])
+        try:
+            res = await node_ws_registry.call(
+                nid,
+                "lip_sync_video",
+                {"video_base64": video_b64, "audio_base64": audio_b64, "engine": engine},
+                timeout=300.0,
+            )
+            out_b64 = str((res or {}).get("video_base64") or "")
+            if out_b64:
+                lat = round((time.perf_counter() - t0) * 1000.0, 1)
+                applied = bool((res or {}).get("applied", False))
+                log_gateway_request(
+                    api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=nid,
+                    endpoint="/v1/videos/lip-sync", model_name=str((res or {}).get("engine") or engine), status_code=200,
+                    latency_ms=lat, request_preview="lip-sync", response_preview=f"applied={applied}",
+                    client_ip=get_client_ip(request),
+                )
+                out = {"ok": True, "video_base64": out_b64, "applied": applied, "node_name": node["node_name"]}
+                if (res or {}).get("note"):
+                    out["note"] = str(res["note"])
+                return out
+        except Exception as exc:
+            last_err = f"{node.get('node_name')}: {str(exc)[:180]}"
+    return {"ok": True, "video_base64": video_b64, "applied": False, "note": last_err or "lip-sync unavailable"}
+
+
+def _local_ffmpeg_upscale(video_b64: str, target_res: str = "1080p") -> dict[str, Any]:
+    res_key = str(target_res or "1080p").strip().lower()
+    with tempfile.TemporaryDirectory(prefix="gw_up_") as td:
+        in_v = Path(td) / "in.mp4"
+        out_v = Path(td) / "out.mp4"
+        in_v.write_bytes(base64.b64decode(video_b64))
+        w, h = (2160, 3840) if res_key == "4k" else (1080, 1920)
+        try:
+            probe = subprocess.check_output(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(in_v)],
+                text=True, timeout=15,
+            ).strip()
+            if "x" in probe:
+                pw, ph = [int(x) for x in probe.split("x", 1)]
+                if res_key == "4k":
+                    w, h = (2160, 3840) if ph > pw else ((3840, 2160) if pw > ph else (2160, 2160))
+                else:
+                    w, h = (1080, 1920) if ph > pw else ((1920, 1080) if pw > ph else (1080, 1080))
+        except Exception:
+            pass
+        vf = f"scale={w}:{h}:flags=lanczos,unsharp=5:5:0.7:5:5:0.0,format=yuv420p"
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(in_v), "-vf", vf, "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-c:a", "copy", "-movflags", "+faststart", str(out_v)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300,
+        )
+        return {
+            "ok": True,
+            "applied": True,
+            "engine": "gateway-lanczos-hq",
+            "target_res": res_key,
+            "width": w,
+            "height": h,
+            "video_base64": base64.b64encode(out_v.read_bytes()).decode("ascii"),
+        }
+
+
+@app.post("/v1/videos/upscale")
+async def v1_videos_upscale(request: Request):
+    caller = resolve_gateway_caller(request, required_scope=None)
+    body = await request.json()
+    video_b64 = str((body or {}).get("video_base64") or "").strip()
+    if not video_b64:
+        raise HTTPException(status_code=400, detail="video_base64 is required")
+    target_backend = str((body or {}).get("target_backend") or "auto").strip().lower()
+    engine = str((body or {}).get("engine") or "seedvr2").strip().lower()
+    target_res = str((body or {}).get("target_res") or "1080p").strip().lower()
+    t0 = time.perf_counter()
+
+    for node in _ordered_online_gpu_nodes(target_backend):
+        nid = int(node["id"])
+        try:
+            res = await node_ws_registry.call(
+                nid,
+                "upscale_video",
+                {"video_base64": video_b64, "engine": engine, "target_res": target_res},
+                timeout=600.0,
+            )
+            out_b64 = str((res or {}).get("video_base64") or "")
+            if out_b64:
+                lat = round((time.perf_counter() - t0) * 1000.0, 1)
+                log_gateway_request(
+                    api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=nid,
+                    endpoint="/v1/videos/upscale", model_name=str((res or {}).get("engine") or engine), status_code=200,
+                    latency_ms=lat, request_preview=f"upscale {target_res}", response_preview=f"{res.get('width')}x{res.get('height')}",
+                    client_ip=get_client_ip(request),
+                )
+                return {**res, "ok": True, "node_name": node["node_name"]}
+        except Exception:
+            continue
+
+    try:
+        res = await asyncio.to_thread(_local_ffmpeg_upscale, video_b64, target_res)
+        lat = round((time.perf_counter() - t0) * 1000.0, 1)
+        log_gateway_request(
+            api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
+            endpoint="/v1/videos/upscale", model_name="gateway-lanczos-hq", status_code=200,
+            latency_ms=lat, request_preview=f"upscale {target_res}", response_preview=f"{res.get('width')}x{res.get('height')}",
+            client_ip=get_client_ip(request),
+        )
+        return res
+    except Exception as exc:
+        return {"ok": True, "video_base64": video_b64, "applied": False, "note": f"upscale skipped: {str(exc)[:180]}"}
+
+
+async def _run_v1_video_job(
+    job_id: str,
+    target_node: dict[str, Any],
+    payload: dict[str, Any],
+    caller: dict[str, Any],
+    client_ip: str,
+) -> None:
+    job = _V1_VIDEO_JOBS.get(job_id)
+    if not job:
+        return
+    nid = int(target_node["id"])
+    raw_prompt = str(payload.get("prompt") or "").strip()
+    enhance = bool(payload.get("enhance_prompt", True))
+    final_prompt = await _enhance_video_ad_prompt(raw_prompt) if enhance else raw_prompt
+    if job.get("status") == "cancelled":
+        return
+    job["status"] = "running"
+    job["progress"] = 15
+    job["enhanced_prompt"] = final_prompt
+    _save_v1_video_jobs()
+    t0 = time.perf_counter()
+    req_model = str(payload.get("video_model") or payload.get("model") or "")
+    try:
+        res = await node_ws_registry.call(
+            nid,
+            "generate_video",
+            {
+                "prompt": final_prompt,
+                "aspect_ratio": str(payload.get("aspect_ratio") or "9:16"),
+                "num_frames": max(17, min(int(payload.get("num_frames") or 49), 81)),
+                "num_steps": max(12, min(int(payload.get("num_steps") or 28), 50)),
+                "guidance_scale": max(2.0, min(float(payload.get("guidance_scale") or 5.5), 9.0)),
+                "negative_prompt": str(payload.get("negative_prompt") or ""),
+                "model": req_model,
+                "video_model": req_model,
+                "quality": str(payload.get("quality") or "ss_cinema"),
+                "keyframe_engine": str(payload.get("keyframe_engine") or ""),
+                "lipsync_engine": str(payload.get("lipsync_engine") or ""),
+                "upscale_engine": str(payload.get("upscale_engine") or ""),
+                "upscale_res": str(payload.get("upscale_res") or "1080p"),
+                "decode_timestep": float(payload.get("decode_timestep") or 0.05),
+                "decode_noise_scale": float(payload.get("decode_noise_scale") or 0.025),
+                "reference_image_base64": str(payload.get("reference_image_base64") or ""),
+                "seed": payload.get("seed"),
+            },
+            timeout=1800.0,
+        )
+        if job.get("status") == "cancelled":
+            return
+        b64 = str((res or {}).get("video_base64") or "")
+        if not b64:
+            raise RuntimeError("GPU worker did not return video_base64")
+        fname = f"v1_{job_id}.mp4"
+        out_path = VIDEO_DIR / fname
+        out_path.write_bytes(base64.b64decode(b64))
+        video_url = f"/api/media/videos/{fname}"
+        lat = round((time.perf_counter() - t0) * 1000.0, 1)
+        job.update({
+            "status": "completed",
+            "progress": 100,
+            "video_url": video_url,
+            "model": str((res or {}).get("model") or req_model or "wan2.1-t2v-1.3b"),
+            "requested_model": req_model,
+            "downgraded_from": str((res or {}).get("downgraded_from") or ""),
+            "mode": str((res or {}).get("mode") or "t2v"),
+            "duration_s": (res or {}).get("duration_s"),
+            "width": (res or {}).get("width"),
+            "height": (res or {}).get("height"),
+            "latency_ms": lat,
+            "completed_at": time.time(),
+        })
+        _save_v1_video_jobs()
+        log_gateway_request(
+            api_key_id=caller.get("api_key_id"),
+            user_id=caller.get("user_id"),
+            node_id=nid,
+            endpoint="/v1/videos",
+            model_name=job["model"],
+            status_code=200,
+            latency_ms=lat,
+            request_preview=raw_prompt[:500],
+            response_preview=f"{video_url} ({job.get('duration_s')}s)",
+            client_ip=client_ip,
+        )
+    except Exception as exc:
+        lat = round((time.perf_counter() - t0) * 1000.0, 1)
+        if job.get("status") == "cancelled":
+            return
+        job.update({
+            "status": "failed",
+            "progress": 0,
+            "error": str(exc)[:500],
+            "latency_ms": lat,
+            "completed_at": time.time(),
+        })
+        _save_v1_video_jobs()
+        log_gateway_request(
+            api_key_id=caller.get("api_key_id"),
+            user_id=caller.get("user_id"),
+            node_id=nid,
+            endpoint="/v1/videos",
+            model_name=req_model or "wan2.1-t2v-1.3b",
+            status_code=502,
+            latency_ms=lat,
+            request_preview=raw_prompt[:500],
+            error_message=str(exc)[:500],
+            client_ip=client_ip,
+        )
+
+
+@app.post("/v1/videos", status_code=202)
+async def v1_create_video(request: Request):
+    caller = resolve_gateway_caller(request, required_scope=None)
+    body = await request.json()
+    prompt = str((body or {}).get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt is required")
+    target_backend = str((body or {}).get("target_backend") or "auto").strip().lower()
+    if target_backend not in ("auto", "vast", "colab", "split"):
+        target_backend = "auto"
+    video_nodes, online_node = _find_video_nodes(prefer_backend=target_backend)
+    if not online_node:
+        offline_colab = next((n for n in video_nodes if str(n.get("node_type") or "colab") == "colab"), None)
+        if target_backend in ("auto", "colab", "split") and offline_colab and str(offline_colab.get("colab_notebook_url") or "").strip():
+            asyncio.create_task(_trigger_colab_auto_wake(reason="v1_video_gen", target_node_id=int(offline_colab["id"])))
+        raise HTTPException(
+            status_code=503,
+            detail=f"Video node ({target_backend}) is offline — auto-wake triggered if configured",
+        )
+
+    job_id = uuid.uuid4().hex[:16]
+    _V1_VIDEO_JOBS[job_id] = {
+        "id": job_id,
+        "status": "queued",
+        "progress": 5,
+        "node_id": int(online_node["id"]),
+        "node_name": online_node["node_name"],
+        "node_type": online_node.get("node_type") or "colab",
+        "target_backend": target_backend,
+        "model": str(body.get("video_model") or body.get("model") or "wan2.1-t2v-1.3b"),
+        "user_id": caller.get("user_id"),
+        "created_at": time.time(),
+    }
+    _save_v1_video_jobs()
+    asyncio.create_task(_run_v1_video_job(job_id, online_node, body, caller, get_client_ip(request)))
+    return {
+        "id": job_id,
+        "status": "queued",
+        "polling_url": f"/v1/videos/{job_id}",
+        "node_name": online_node["node_name"],
+        "node_type": online_node.get("node_type") or "colab",
+    }
+
+
+@app.get("/v1/videos/{job_id}")
+async def v1_get_video_job(job_id: str, request: Request):
+    caller = resolve_gateway_caller(request, required_scope=None)
+    job = _V1_VIDEO_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Video job not found")
+    if job.get("user_id") != caller.get("user_id") and caller.get("mode") != "session":
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return {k: v for k, v in job.items() if k != "user_id"}
+
+
+async def _cancel_v1_video_job(job_id: str, request: Request) -> dict[str, Any]:
+    caller = resolve_gateway_caller(request, required_scope=None)
+    job = _V1_VIDEO_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Video job not found")
+    if job.get("user_id") != caller.get("user_id") and caller.get("mode") != "session":
+        raise HTTPException(status_code=403, detail="Forbidden")
+    prev = str(job.get("status") or "")
+    if prev in {"completed", "failed", "cancelled"}:
+        return {"id": job_id, "status": prev, "cancelled": prev == "cancelled", "node_notified": False,
+                "detail": "job already finished" if prev != "cancelled" else "already cancelled"}
+    job.update({"status": "cancelled", "progress": 0, "error": "cancelled by user",
+                "cancelled_at": time.time(), "completed_at": time.time()})
+    _save_v1_video_jobs()
+    notified = False
+    nid = job.get("node_id")
+    if nid is not None and prev == "running":
+        try:
+            await node_ws_registry.call(int(nid), "cancel_generation", {}, timeout=15.0)
+            notified = True
+        except Exception as exc:
+            job["cancel_note"] = f"node notify failed: {str(exc)[:200]}"
+    return {"id": job_id, "status": "cancelled", "cancelled": True, "previous_status": prev, "node_notified": notified}
+
+
+@app.delete("/v1/videos/{job_id}")
+async def v1_delete_video_job(job_id: str, request: Request):
+    return await _cancel_v1_video_job(job_id, request)
+
+
+@app.post("/v1/videos/{job_id}/cancel")
+async def v1_cancel_video_job(job_id: str, request: Request):
+    return await _cancel_v1_video_job(job_id, request)
 
 
 # ==================== Static SPA Frontend ====================
