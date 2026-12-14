@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=18" />
+  <link rel="stylesheet" href="/static/styles.css?v=19" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -633,111 +633,144 @@
 
         <!-- PAGE 7: VAST.AI A100 SXM4 & DRAMA 4K FULL PIPELINE -->
         <section id="page-vast" class="page hidden">
-          <div class="page-head">
+          <div class="vast-hero">
             <div>
-              <h2>Vast.ai GPU Cloud &amp; Drama 4K Pipeline</h2>
-              <p class="muted small">จัดการเครื่องเช่า A100 SXM4 บน Vast.ai และรัน Full Pipeline ในเครื่องเดียว (Keyframe → Video → Lip-Sync → Upscale 4K)</p>
+              <div class="vast-eyebrow">GPU Cloud · Single-Machine Pipeline</div>
+              <h2 class="vast-title">Vast.ai &amp; Drama 4K Studio</h2>
+              <p class="muted small" style="margin:4px 0 0;">เช่าเครื่อง A100 SXM4 รันครบจบในเครื่องเดียว — Keyframe → Video → Lip-Sync → Upscale 4K</p>
             </div>
             <div class="head-actions">
-              <button class="btn btn-ghost btn-pill btn-sm" onclick="loadVastPage()">รีเฟรช</button>
-              <a href="https://cloud.vast.ai/" target="_blank" rel="noopener" class="btn btn-ghost btn-pill btn-sm">เปิด Vast.ai ↗</a>
+              <button class="btn btn-ghost btn-sm" onclick="loadVastPage()">รีเฟรช</button>
+              <a href="https://cloud.vast.ai/" target="_blank" rel="noopener" class="btn btn-primary btn-sm">Console ↗</a>
             </div>
           </div>
 
-          <div id="vast-summary-strip" class="fleet-stat-strip"></div>
+          <div id="vast-summary-strip" class="vast-kpi-grid"></div>
 
-          <div class="section-label">Single-Machine Drama 4K Pipeline (A100 SXM4)</div>
-          <div class="bento-card drama-pipeline-card">
-            <div class="drama-stages-bar">
-              <div class="drama-stage"><span class="ds-num">1</span><div><strong>Keyframe</strong><small>SDXL Turbo / Image</small></div></div>
-              <span class="ds-arrow">→</span>
-              <div class="drama-stage"><span class="ds-num">2</span><div><strong>Video Gen</strong><small>Wan2.1 (T2V / I2V)</small></div></div>
-              <span class="ds-arrow">→</span>
-              <div class="drama-stage"><span class="ds-num">3</span><div><strong>Lip-Sync</strong><small>Audio Sync / Wav2Lip</small></div></div>
-              <span class="ds-arrow">→</span>
-              <div class="drama-stage"><span class="ds-num">4</span><div><strong>Upscale 4K</strong><small>2160×3840 / 3840×2160</small></div></div>
+          <div class="vast-split-layout">
+            <!-- Left: Drama 4K Studio -->
+            <div class="bento-card vast-studio-card">
+              <div class="vast-card-head">
+                <div>
+                  <h3>Drama 4K Pipeline</h3>
+                  <p class="muted small">คลิกที่แต่ละขั้นตอนเพื่อเปิด/ปิดก่อนรัน</p>
+                </div>
+                <span class="vast-chip mono">A100 SXM4</span>
+              </div>
+
+              <div class="vast-stepper">
+                <button type="button" class="vs-step is-on" data-cb="drama-st-kf" onclick="toggleDramaStage(this)">
+                  <span class="vs-num">01</span>
+                  <span class="vs-text"><strong>Keyframe</strong><small>SDXL Turbo</small></span>
+                </button>
+                <span class="vs-line"></span>
+                <button type="button" class="vs-step is-on" data-cb="drama-st-vid" onclick="toggleDramaStage(this)">
+                  <span class="vs-num">02</span>
+                  <span class="vs-text"><strong>Video</strong><small>Wan2.1</small></span>
+                </button>
+                <span class="vs-line"></span>
+                <button type="button" class="vs-step" data-cb="drama-st-lip" onclick="toggleDramaStage(this)">
+                  <span class="vs-num">03</span>
+                  <span class="vs-text"><strong>Lip-Sync</strong><small>Audio Sync</small></span>
+                </button>
+                <span class="vs-line"></span>
+                <button type="button" class="vs-step is-on" data-cb="drama-st-4k" onclick="toggleDramaStage(this)">
+                  <span class="vs-num">04</span>
+                  <span class="vs-text"><strong>Upscale 4K</strong><small>H.264 4K</small></span>
+                </button>
+              </div>
+
+              <!-- Hidden checkboxes synced with stepper buttons -->
+              <input type="checkbox" id="drama-st-kf" checked class="hidden" />
+              <input type="checkbox" id="drama-st-vid" checked class="hidden" />
+              <input type="checkbox" id="drama-st-lip" class="hidden" />
+              <input type="checkbox" id="drama-st-4k" checked class="hidden" />
+
+              <form onsubmit="submitDramaPipeline(event)" class="drama-form">
+                <div class="field">
+                  <label>คำอธิบายฉาก / บทละคร</label>
+                  <textarea id="drama-prompt" rows="3" required placeholder="เช่น ฉากนางเอกยืนริมหน้าต่างในคืนฝนตก แสงนีออนสะท้อนน้ำตา กล้องค่อยๆ ซูมเข้าแบบภาพยนตร์"></textarea>
+                  <span class="muted small" style="margin-top:4px;display:block;">AI จะช่วยเกลาข้อความเป็น Cinematic English Prompt ให้อัตโนมัติ</span>
+                </div>
+
+                <div class="vast-controls-row">
+                  <div class="field">
+                    <label>สัดส่วน</label>
+                    <select id="drama-aspect">
+                      <option value="9:16" selected>9:16 Vertical</option>
+                      <option value="16:9">16:9 Cinema</option>
+                      <option value="1:1">1:1 Square</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label>ความยาว</label>
+                    <select id="drama-frames">
+                      <option value="33">33 frames (~2s)</option>
+                      <option value="49" selected>49 frames (~3s)</option>
+                      <option value="65">65 frames (~4s)</option>
+                      <option value="81">81 frames (~5s)</option>
+                    </select>
+                  </div>
+                  <button type="submit" class="btn btn-primary vast-run-btn" id="drama-run-btn">เริ่มรัน Pipeline</button>
+                </div>
+
+                <div id="drama-audio-row" class="vast-audio-box hidden">
+                  <label for="drama-audio-file">แนบไฟล์เสียงบทพูด (.wav / .mp3)</label>
+                  <input type="file" id="drama-audio-file" accept="audio/*" />
+                </div>
+              </form>
             </div>
-            <form onsubmit="submitDramaPipeline(event)" class="drama-form">
-              <div class="field">
-                <label>คำอธิบายฉาก / บทละคร (ไทยหรืออังกฤษ — AI ช่วยปรับเป็น Cinematic Prompt ให้อัตโนมัติ)</label>
-                <textarea id="drama-prompt" rows="2" required placeholder="เช่น ฉากนางเอกยืนริมหน้าต่างในคืนฝนตก แสงนีออนสะท้อนน้ำตา กล้องค่อยๆ ซูมเข้าแบบภาพยนตร์"></textarea>
-              </div>
-              <div class="drama-options-row">
-                <div class="field">
-                  <label>สัดส่วน</label>
-                  <select id="drama-aspect">
-                    <option value="9:16" selected>9:16 (Vertical Drama / Reels)</option>
-                    <option value="16:9">16:9 (Cinema / YouTube)</option>
-                    <option value="1:1">1:1 (Square)</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label>Frames</label>
-                  <select id="drama-frames">
-                    <option value="33">33 (~2 วินาที)</option>
-                    <option value="49" selected>49 (~3 วินาที)</option>
-                    <option value="65">65 (~4 วินาที)</option>
-                    <option value="81">81 (~5 วินาที)</option>
-                  </select>
-                </div>
-                <div class="field drama-toggles">
-                  <label><input type="checkbox" id="drama-st-kf" checked /> Keyframe</label>
-                  <label><input type="checkbox" id="drama-st-vid" checked /> Video</label>
-                  <label><input type="checkbox" id="drama-st-lip" /> Lip-Sync</label>
-                  <label><input type="checkbox" id="drama-st-4k" checked /> Upscale 4K</label>
-                </div>
-                <button type="submit" class="btn btn-primary btn-sm" id="drama-run-btn">รัน Full Pipeline</button>
-              </div>
-              <div id="drama-audio-row" class="field hidden" style="margin-top:8px;">
-                <label>ไฟล์เสียงบทพูดสำหรับ Lip-Sync (.wav / .mp3)</label>
-                <input type="file" id="drama-audio-file" accept="audio/*" />
-              </div>
-            </form>
-          </div>
 
-          <div class="section-label">Vast.ai Account &amp; Configuration</div>
-          <div class="bento-card vast-config-card">
-            <div class="vast-cfg-grid">
-              <div class="field">
-                <label>Vast.ai API Key</label>
-                <input type="password" id="vast-key" class="mono" placeholder="เว้นว่างหากไม่เปลี่ยน" />
+            <!-- Right: Vast.ai Account & Search Settings -->
+            <div class="bento-card vast-settings-card">
+              <div class="vast-card-head">
+                <div>
+                  <h3>Account &amp; Filters</h3>
+                  <p class="muted small">ตั้งค่าการเชื่อมต่อและตัวกรองราคา</p>
+                </div>
               </div>
-              <div class="field">
-                <label>Default GPU</label>
-                <select id="vast-gpu">
-                  <option value="A100 SXM4">A100 SXM4</option>
-                  <option value="A100 PCIE">A100 PCIE</option>
-                  <option value="H100 SXM">H100 SXM</option>
-                  <option value="L40S">L40S</option>
-                  <option value="RTX 4090">RTX 4090</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>Min VRAM (GB)</label>
-                <input type="number" id="vast-min-vram" min="16" max="320" value="40" />
-              </div>
-              <div class="field">
-                <label>Max Price ($/hr)</label>
-                <input type="number" id="vast-max-price" step="0.05" min="0.1" max="15" value="1.5" />
-              </div>
-              <div class="field">
-                <label>Disk (GB)</label>
-                <input type="number" id="vast-disk" min="30" max="500" value="80" />
-              </div>
-              <div class="field" style="justify-content:flex-end;">
-                <button class="btn btn-primary btn-sm admin-only hidden" onclick="saveVastConfig()">บันทึก &amp; ค้นหาใหม่</button>
+              <div class="vast-settings-stack">
+                <div class="field">
+                  <label>Vast.ai API Key</label>
+                  <input type="password" id="vast-key" class="mono" placeholder="เว้นว่างหากไม่เปลี่ยน" />
+                </div>
+                <div class="field">
+                  <label>Target GPU</label>
+                  <select id="vast-gpu">
+                    <option value="A100 SXM4">A100 SXM4</option>
+                    <option value="A100 PCIE">A100 PCIE</option>
+                    <option value="H100 SXM">H100 SXM</option>
+                    <option value="L40S">L40S</option>
+                    <option value="RTX 4090">RTX 4090</option>
+                  </select>
+                </div>
+                <div class="vast-mini-grid">
+                  <div class="field">
+                    <label>Min VRAM (GB)</label>
+                    <input type="number" id="vast-min-vram" min="16" max="320" value="40" />
+                  </div>
+                  <div class="field">
+                    <label>Max $/hr</label>
+                    <input type="number" id="vast-max-price" step="0.05" min="0.1" max="15" value="1.5" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label>Disk Size (GB)</label>
+                  <input type="number" id="vast-disk" min="30" max="500" value="80" />
+                </div>
+                <button class="btn btn-primary btn-sm admin-only hidden" style="width:100%;" onclick="saveVastConfig()">บันทึก &amp; ค้นหาเครื่องใหม่</button>
               </div>
             </div>
           </div>
 
           <div class="section-label">Active Instances</div>
-          <div id="vast-instances-wrap" class="bento-card"></div>
+          <div id="vast-instances-wrap" class="bento-card vast-section-card"></div>
 
-          <div class="section-label">Live Market Offers (Verified On-Demand)</div>
-          <div id="vast-offers-wrap" class="bento-card"></div>
+          <div class="section-label">Live Market Offers · Verified On-Demand</div>
+          <div id="vast-offers-wrap" class="bento-card vast-section-card"></div>
 
-          <div class="section-label">Recent Drama Pipeline Jobs</div>
-          <div id="drama-jobs-wrap" class="bento-card"></div>
+          <div class="section-label">Recent Pipeline Outputs</div>
+          <div id="drama-jobs-wrap" class="bento-card vast-section-card"></div>
         </section>
 
         <!-- PAGE 6: GUIDE & DOCUMENTATION -->
@@ -887,6 +920,6 @@ print(res.choices[0].message.content)</code></pre>
     </div>
   </div>
 
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

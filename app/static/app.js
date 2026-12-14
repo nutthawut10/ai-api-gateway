@@ -2790,6 +2790,17 @@ document.addEventListener('keydown', e => {
 })();
 
 // ==================== Vast.ai A100 SXM4 & Drama 4K Pipeline ====================
+function toggleDramaStage(btn) {
+  const cbId = btn?.dataset?.cb;
+  const cb = cbId ? $(cbId) : null;
+  if (!cb) return;
+  cb.checked = !cb.checked;
+  btn.classList.toggle('is-on', cb.checked);
+  if (cbId === 'drama-st-lip') {
+    $('drama-audio-row')?.classList.toggle('hidden', !cb.checked);
+  }
+}
+
 async function loadVastPage() {
   try {
     const [res, jobsRes] = await Promise.all([
@@ -2817,23 +2828,44 @@ async function loadVastPage() {
       });
     }
 
-    const cheapest = offers.length ? `$${Number(offers[0].dph_total).toFixed(3)}/hr` : '—';
+    const cheapest = offers.length ? `$${Number(offers[0].dph_total).toFixed(3)}` : '—';
+    const runningCnt = insts.filter(x => x.status === 'running').length;
     const summaryEl = $('vast-summary-strip');
     if (summaryEl) {
       summaryEl.innerHTML = `
-        <div class="stat-cell"><div class="stat-label">Vast.ai Credit</div><div class="stat-val tabular">${acc ? '$' + Number(acc.credit || 0).toFixed(2) : '—'}</div><div class="stat-sub">${esc(acc?.email || (res.configured ? 'Connected' : 'Not configured'))}</div></div>
-        <div class="stat-cell"><div class="stat-label">Active Instances</div><div class="stat-val tabular">${insts.length}</div><div class="stat-sub">${insts.filter(x => x.status === 'running').length} running</div></div>
-        <div class="stat-cell"><div class="stat-label">Target GPU</div><div class="stat-val">${esc(cfg.default_gpu || 'A100 SXM4')}</div><div class="stat-sub">≥ ${cfg.min_vram_gb || 40} GB VRAM</div></div>
-        <div class="stat-cell"><div class="stat-label">Cheapest Offer</div><div class="stat-val tabular">${cheapest}</div><div class="stat-sub">On-demand verified</div></div>
+        <div class="vast-kpi-card">
+          <div class="vk-label">Available Credit</div>
+          <div class="vk-value tabular">${acc ? '$' + Number(acc.credit || 0).toFixed(2) : '—'}</div>
+          <div class="vk-sub"><span class="vk-dot ${acc ? 'is-ok' : ''}"></span>${esc(acc?.email || (res.configured ? 'Connected' : 'Not configured'))}</div>
+        </div>
+        <div class="vast-kpi-card">
+          <div class="vk-label">Active Instances</div>
+          <div class="vk-value tabular">${insts.length}</div>
+          <div class="vk-sub"><span class="vk-dot ${runningCnt > 0 ? 'is-ok' : ''}"></span>${runningCnt} running</div>
+        </div>
+        <div class="vast-kpi-card">
+          <div class="vk-label">Target GPU</div>
+          <div class="vk-value">${esc(cfg.default_gpu || 'A100 SXM4')}</div>
+          <div class="vk-sub">≥ ${cfg.min_vram_gb || 40} GB VRAM · ${cfg.disk_gb || 80} GB Disk</div>
+        </div>
+        <div class="vast-kpi-card">
+          <div class="vk-label">Best Market Rate</div>
+          <div class="vk-value tabular">${cheapest}<small class="vk-unit">${offers.length ? '/hr' : ''}</small></div>
+          <div class="vk-sub">Verified on-demand</div>
+        </div>
       `;
     }
 
     const instWrap = $('vast-instances-wrap');
     if (instWrap) {
       if (res.error) {
-        instWrap.innerHTML = `<div class="muted small" style="padding:14px;color:var(--danger);">Vast.ai API error: ${esc(res.error)}</div>`;
+        instWrap.innerHTML = `<div class="vast-empty" style="color:var(--danger);">Vast.ai API error: ${esc(res.error)}</div>`;
       } else if (!insts.length) {
-        instWrap.innerHTML = `<div class="muted small" style="padding:16px;">ยังไม่มีเครื่องที่เช่าเปิดอยู่บน Vast.ai — เลือกเครื่อง <strong>A100 SXM4</strong> จากตารางด้านล่างเพื่อเริ่มใช้งาน</div>`;
+        instWrap.innerHTML = `
+          <div class="vast-empty">
+            <div class="vast-empty-title">ยังไม่มีเครื่องเช่าที่กำลังทำงาน</div>
+            <div class="muted small">เลือกเครื่อง <strong>${esc(cfg.default_gpu || 'A100 SXM4')}</strong> จากตาราง Live Market Offers ด้านล่างเพื่อเปิดใช้งาน Drama 4K Pipeline</div>
+          </div>`;
       } else {
         instWrap.innerHTML = `
           <div class="table-wrap"><table class="data-table">
@@ -2863,22 +2895,29 @@ async function loadVastPage() {
     const offWrap = $('vast-offers-wrap');
     if (offWrap) {
       if (!offers.length) {
-        offWrap.innerHTML = `<div class="muted small" style="padding:16px;">ไม่พบเครื่องที่ตรงเงื่อนไข ลองเพิ่ม Max Price ($/hr) หรือลด Min VRAM แล้วกดบันทึก</div>`;
+        offWrap.innerHTML = `<div class="vast-empty"><div class="vast-empty-title">ไม่พบเครื่องที่ตรงเงื่อนไข</div><div class="muted small">ลองเพิ่ม Max $/hr หรือลด Min VRAM ด้านบนขวาแล้วกดบันทึก</div></div>`;
       } else {
+        const bestRelIdx = offers.reduce((bi, o, i) => (i === 0 || (o.reliability >= 98 && o.dph_total < offers[bi].dph_total) ? i : bi), 0);
         offWrap.innerHTML = `
-          <div class="table-wrap"><table class="data-table">
-            <thead><tr><th>Offer</th><th>GPU</th><th>VRAM / RAM</th><th>Reliability</th><th>Network</th><th>Location</th><th>Price</th><th></th></tr></thead>
-            <tbody>${offers.map(o => `
+          <div class="table-wrap"><table class="data-table vast-offers-table">
+            <thead><tr><th>Offer</th><th>GPU</th><th>Specs</th><th>Reliability</th><th>Bandwidth</th><th>Region</th><th style="text-align:right;">Rate</th><th></th></tr></thead>
+            <tbody>${offers.map((o, i) => {
+              const dl = o.inet_down_mbps >= 1000 ? `${(o.inet_down_mbps / 1000).toFixed(1)} Gbps` : `${o.inet_down_mbps} Mbps`;
+              const relCls = o.reliability >= 98 ? 'is-ok' : (o.reliability >= 95 ? 'is-warn' : '');
+              return `
               <tr>
-                <td class="mono small">#${o.id}</td>
-                <td><strong>${esc(o.gpu_name)}</strong></td>
-                <td class="tabular small">${o.vram_gb} GB / ${o.ram_gb} GB</td>
-                <td class="tabular small">${o.reliability}%</td>
-                <td class="tabular small">${o.inet_down_mbps} Mbps</td>
-                <td class="small">${esc(o.geolocation)}</td>
-                <td class="mono tabular"><strong>$${Number(o.dph_total).toFixed(3)}/hr</strong></td>
-                <td>${isAdmin ? `<button class="btn btn-primary btn-xs" onclick="launchVastOffer(${o.id}, '${esc(o.gpu_name)}', ${Number(o.dph_total).toFixed(3)})">Launch</button>` : ''}</td>
-              </tr>`).join('')}
+                <td class="mono small muted">#${o.id}</td>
+                <td>
+                  <div class="vast-gpu-cell"><strong>${esc(o.gpu_name)}</strong>${i === 0 ? '<span class="vast-tag">Cheapest</span>' : (i === bestRelIdx && bestRelIdx !== 0 ? '<span class="vast-tag">Best Value</span>' : '')}</div>
+                </td>
+                <td class="tabular small">${o.vram_gb} GB VRAM<div class="muted">${o.ram_gb} GB RAM · ${o.cpu_cores} vCPU</div></td>
+                <td class="tabular small"><span class="vk-dot ${relCls}"></span>${o.reliability}%</td>
+                <td class="tabular small">${dl}</td>
+                <td class="small muted">${esc(o.geolocation)}</td>
+                <td class="mono tabular" style="text-align:right;"><strong>$${Number(o.dph_total).toFixed(3)}</strong><span class="muted small">/hr</span></td>
+                <td style="text-align:right;">${isAdmin ? `<button class="btn btn-primary btn-xs" onclick="launchVastOffer(${o.id}, '${esc(o.gpu_name)}', ${Number(o.dph_total).toFixed(3)})">Launch</button>` : ''}</td>
+              </tr>`;
+            }).join('')}
             </tbody>
           </table></div>`;
       }
