@@ -2019,3 +2019,187 @@ input:focus, select:focus, textarea:focus {
   .vast-controls-row { grid-template-columns: 1fr 1fr !important; }
   .vast-controls-row .vast-run-btn { grid-column: span 2; }
 }
+
+/* =====================================================================
+   v6 Unified Editorial Control-Plane (All Pages Match #vast)
+   Text-first calm navigation, muted tints, zero flashy colors
+   ===================================================================== */
+.sidebar {
+  width: 224px !important;
+  padding: 18px 12px 14px !important;
+}
+.main-area {
+  margin-left: 224px !important;
+}
+.sidebar-header {
+  padding: 2px 10px 16px !important;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.brand-title {
+  font-size: 14.5px !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.02em;
+  color: var(--text-1) !important;
+}
+.brand-sub {
+  font-size: 11px !important;
+  color: var(--text-3) !important;
+  font-weight: 400;
+}
+.sidebar-nav {
+  gap: 16px !important;
+  padding-top: 8px;
+}
+.nav-group-label {
+  font-size: 10px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.09em !important;
+  color: var(--text-3) !important;
+  padding: 0 10px 5px !important;
+}
+.sidebar-nav .nav-item {
+  padding: 7px 10px !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  border-radius: 7px !important;
+  color: var(--text-2) !important;
+  background: transparent !important;
+  gap: 0 !important;
+}
+.sidebar-nav .nav-item:hover {
+  color: var(--text-1) !important;
+  background: var(--bg-subtle) !important;
+}
+.sidebar-nav .nav-item.active {
+  color: var(--text-1) !important;
+  font-weight: 600 !important;
+  background: var(--bg-subtle) !important;
+}
+.sidebar-nav .nav-item.active::before {
+  width: 2px !important;
+  top: 6px !important;
+  bottom: 6px !important;
+  background: var(--text-1) !important;
+}
+.sidebar-footer {
+  border-top: 1px solid var(--border) !important;
+  padding-top: 12px !important;
+}
+.avatar {
+  background: var(--bg-subtle) !important;
+  color: var(--text-1) !important;
+  border: 1px solid var(--border) !important;
+  font-weight: 600 !important;
+}
+
+.topbar {
+  height: 52px !important;
+  min-height: 52px !important;
+  padding: 0 24px !important;
+}
+.content {
+  padding: 22px 24px 36px !important;
+  max-width: 1320px;
+}
+
+/* Unified Page Header (matches #vast) */
+.page-head {
+  align-items: flex-end !important;
+  margin-bottom: 18px !important;
+  gap: 14px;
+}
+.page-head h2 {
+  font-size: 23px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.025em !important;
+  color: var(--text-1) !important;
+  margin: 0 !important;
+}
+.page-head p {
+  margin: 4px 0 0 !important;
+  font-size: 13px !important;
+  color: var(--text-2) !important;
+}
+
+/* Quiet Monochrome Switches & Understated Status Badges */
+.ios-switch {
+  background: var(--border-strong) !important;
+  box-shadow: none !important;
+}
+.ios-switch-input:checked + .ios-switch {
+  background: var(--text-1) !important;
+}
+.ios-switch::after {
+  background: var(--bg-card) !important;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.18) !important;
+}
+
+.badge-success {
+  background: rgba(22, 163, 74, 0.10) !important;
+  color: #15803d !important;
+  border: 1px solid rgba(22, 163, 74, 0.20) !important;
+}
+.badge-warning {
+  background: rgba(217, 119, 6, 0.10) !important;
+  color: #b45309 !important;
+  border: 1px solid rgba(217, 119, 6, 0.20) !important;
+}
+.badge-danger {
+  background: rgba(220, 38, 38, 0.08) !important;
+  color: #b91c1c !important;
+  border: 1px solid rgba(220, 38, 38, 0.18) !important;
+}
+.badge-info, .badge-purple {
+  background: var(--bg-subtle) !important;
+  color: var(--text-2) !important;
+  border: 1px solid var(--border) !important;
+}
+.badge-muted {
+  background: var(--bg-subtle) !important;
+  color: var(--text-3) !important;
+  border: 1px solid var(--border) !important;
+}
+[data-theme="dark"] .badge-success { color: #86efac !important; }
+[data-theme="dark"] .badge-warning { color: #fcd34d !important; }
+[data-theme="dark"] .badge-danger { color: #fca5a5 !important; }
+
+/* Remove flashy colors on KPI cards, progress bars & segmented controls */
+.kpi-card, .stat-cell, .provider-card, .fleet-node-card, .guide-card, .routing-order-card, .fleet-policy-card {
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 10px !important;
+  box-shadow: var(--shadow-xs) !important;
+}
+.kpi-icon, .provider-mark {
+  display: none !important;
+}
+.progress-track, .bar-track {
+  background: var(--bg-subtle) !important;
+}
+.progress-fill, .bar-fill {
+  background: var(--text-1) !important;
+}
+.ios-segmented {
+  background: var(--bg-subtle) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 8px !important;
+  padding: 2px !important;
+}
+.ios-segmented .seg-btn {
+  border-radius: 6px !important;
+  color: var(--text-2) !important;
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+}
+.ios-segmented .seg-btn.active {
+  background: var(--bg-card) !important;
+  color: var(--text-1) !important;
+  box-shadow: var(--shadow-xs) !important;
+}
+
+@media (max-width: 900px) {
+  .main-area { margin-left: 0 !important; }
+  .content { padding: 16px 14px 84px !important; }
+  .topbar { padding: 0 14px !important; }
+}
