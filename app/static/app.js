@@ -2820,6 +2820,9 @@ async function loadVastPage() {
     const acc = res.account || null;
     const insts = res.instances || [];
     const offers = res.offers || [];
+    const fx = Number(res.usd_thb_rate || 34.0);
+    state.usdThbRate = fx;
+    const thb = usd => `฿${(Number(usd || 0) * fx).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     const isAdmin = state.user?.role === 'admin';
 
     if ($('vast-key')) $('vast-key').placeholder = cfg.key_masked || 'วาง Vast.ai API Key';
@@ -2837,33 +2840,34 @@ async function loadVastPage() {
       });
     }
 
-    const cheapest = offers.length ? `$${Number(offers[0].dph_total).toFixed(3)}` : '—';
-    const estHours = (acc && offers.length && Number(offers[0].dph_total) > 0)
-      ? `≈ ${(Number(acc.credit || 0) / Number(offers[0].dph_total)).toFixed(1)} hrs runtime`
+    const cheapestUsd = offers.length ? Number(offers[0].dph_total) : 0;
+    const cheapestThb = offers.length ? thb(cheapestUsd) : '—';
+    const estHours = (acc && cheapestUsd > 0)
+      ? `≈ ${(Number(acc.credit || 0) / cheapestUsd).toFixed(1)} ชม.`
       : '';
     const runningCnt = insts.filter(x => x.status === 'running').length;
     const summaryEl = $('vast-summary-strip');
     if (summaryEl) {
       summaryEl.innerHTML = `
         <div class="vast-kpi-card">
-          <div class="vk-label">Available Credit</div>
-          <div class="vk-value tabular">${acc ? '$' + Number(acc.credit || 0).toFixed(2) : '—'}</div>
-          <div class="vk-sub"><span class="vk-dot ${acc ? 'is-ok' : ''}"></span>${esc(estHours || acc?.email || (res.configured ? 'Connected' : 'Not configured'))}</div>
+          <div class="vk-label">เครดิตคงเหลือ (THB)</div>
+          <div class="vk-value tabular">${acc ? thb(acc.credit || 0) : '—'}</div>
+          <div class="vk-sub"><span class="vk-dot ${acc ? 'is-ok' : ''}"></span>${acc ? `$${Number(acc.credit || 0).toFixed(2)}${estHours ? ` · ${estHours}` : ''}` : esc(res.configured ? 'Connected' : 'Not configured')}</div>
         </div>
         <div class="vast-kpi-card">
-          <div class="vk-label">Active Instances</div>
+          <div class="vk-label">เครื่องที่เปิดอยู่</div>
           <div class="vk-value tabular">${insts.length}</div>
           <div class="vk-sub"><span class="vk-dot ${runningCnt > 0 ? 'is-ok' : ''}"></span>${runningCnt} running</div>
         </div>
         <div class="vast-kpi-card">
-          <div class="vk-label">Target GPU</div>
+          <div class="vk-label">GPU เป้าหมาย</div>
           <div class="vk-value">${esc(cfg.default_gpu || 'A100 SXM4')}</div>
           <div class="vk-sub">≥ ${cfg.min_vram_gb || 40} GB VRAM · ${cfg.disk_gb || 80} GB Disk</div>
         </div>
         <div class="vast-kpi-card">
-          <div class="vk-label">Best Market Rate</div>
-          <div class="vk-value tabular">${cheapest}<small class="vk-unit">${offers.length ? '/hr' : ''}</small></div>
-          <div class="vk-sub">Verified on-demand</div>
+          <div class="vk-label">ราคาถูกสุดต่อชั่วโมง</div>
+          <div class="vk-value tabular">${cheapestThb}<small class="vk-unit">${offers.length ? '/ชม.' : ''}</small></div>
+          <div class="vk-sub">${offers.length ? `$${cheapestUsd.toFixed(3)}/hr · 1 USD ≈ ฿${fx.toFixed(2)}` : `1 USD ≈ ฿${fx.toFixed(2)}`}</div>
         </div>
       `;
     }
@@ -2888,7 +2892,7 @@ async function loadVastPage() {
                 <td>${esc(x.gpu_name)} ×${x.num_gpus}</td>
                 <td class="tabular">${x.vram_gb} GB</td>
                 <td><span class="badge ${x.status === 'running' ? 'badge-success' : 'badge-muted'}">${esc(x.status)}</span></td>
-                <td class="mono tabular">$${Number(x.dph_total).toFixed(3)}/hr</td>
+                <td class="mono tabular"><strong>${thb(x.dph_total)}/ชม.</strong><div class="muted small">$${Number(x.dph_total).toFixed(3)}/hr</div></td>
                 <td class="small">${esc(x.geolocation || '-')}</td>
                 <td>${isAdmin ? `
                   <div class="row-gap">
@@ -2926,7 +2930,7 @@ async function loadVastPage() {
                 <td class="tabular small"><span class="vk-dot ${relCls}"></span>${o.reliability}%</td>
                 <td class="tabular small">${dl}</td>
                 <td class="small muted">${esc(o.geolocation)}</td>
-                <td class="mono tabular" style="text-align:right;"><strong>$${Number(o.dph_total).toFixed(3)}</strong><span class="muted small">/hr</span></td>
+                <td class="mono tabular" style="text-align:right;"><strong>${thb(o.dph_total)}</strong><span class="muted small">/ชม.</span><div class="muted small">$${Number(o.dph_total).toFixed(3)}/hr</div></td>
                 <td style="text-align:right;">${isAdmin ? `<button class="btn btn-primary btn-xs" onclick="launchVastOffer(${o.id}, '${esc(o.gpu_name)}', ${Number(o.dph_total).toFixed(3)})">Launch</button>` : ''}</td>
               </tr>`;
             }).join('')}
@@ -2990,8 +2994,10 @@ async function saveVastConfig() {
 }
 
 async function launchVastOffer(offerId, gpuName, price) {
+  const fx = Number(state.usdThbRate || 34.0);
+  const thbHr = (Number(price) * fx).toFixed(2);
   const disk = Number($('vast-disk')?.value || 80);
-  if (!confirm(`ยืนยันเช่าเครื่อง ${gpuName} (Offer #${offerId}) ราคาประมาณ $${price}/hr, Disk ${disk}GB ?\n(Vast.ai จะหักเครดิตตามเวลาจริงที่เปิดเครื่อง)`)) return;
+  if (!confirm(`ยืนยันเช่าเครื่อง ${gpuName} (Offer #${offerId})\nราคาประมาณ ฿${thbHr}/ชม. ($${price}/hr), Disk ${disk}GB ?\n(Vast.ai จะหักเครดิตตามเวลาจริงที่เปิดเครื่อง)`)) return;
   try {
     const res = await api('/api/vast/instances/launch', {
       method: 'POST',
@@ -3063,12 +3069,14 @@ async function launchCheapestVast(mode = 'cheapest') {
     if (!o) { toast('ไม่พบเครื่องที่ตรงเงื่อนไข', 'warning'); return; }
     const label = mode === 'best_value' ? 'Best Value (Reliability ≥ 98%)' : 'ถูกที่สุด';
     const disk = Number($('vast-disk')?.value || 80);
+    const fx = Number(state.usdThbRate || 34.0);
+    const thbHr = (Number(o.dph_total) * fx).toFixed(2);
     const ok = confirm(
       `ระบบเลือกเครื่อง${label}:\n\n` +
       `• GPU: ${o.gpu_name} (${o.vram_gb} GB VRAM / ${o.ram_gb} GB RAM)\n` +
       `• Offer: #${o.id} · ${o.geolocation}\n` +
       `• Reliability: ${o.reliability}% · Down: ${o.inet_down_mbps} Mbps\n` +
-      `• ราคา: $${Number(o.dph_total).toFixed(3)}/hr · Disk ${disk} GB\n\n` +
+      `• ราคา: ฿${thbHr}/ชม. ($${Number(o.dph_total).toFixed(3)}/hr) · Disk ${disk} GB\n\n` +
       `ยืนยันเปิดเครื่องนี้?`
     );
     if (!ok) return;

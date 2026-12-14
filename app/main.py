@@ -4415,12 +4415,34 @@ def get_vast_worker_script():
     return Response(content=script_path.read_text(encoding="utf-8"), media_type="text/x-python; charset=utf-8")
 
 
+_FX_CACHE: dict[str, Any] = {"rate": 34.0, "ts": 0.0}
+
+
+async def _get_usd_thb_rate() -> float:
+    now_m = time.monotonic()
+    if _FX_CACHE["ts"] and (now_m - _FX_CACHE["ts"]) < 3600.0:
+        return float(_FX_CACHE["rate"])
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get("https://open.er-api.com/v6/latest/USD")
+            if r.status_code == 200:
+                rate = float(((r.json() or {}).get("rates") or {}).get("THB") or 0)
+                if 20.0 < rate < 60.0:
+                    _FX_CACHE["rate"] = round(rate, 2)
+                    _FX_CACHE["ts"] = now_m
+    except Exception:
+        pass
+    return float(_FX_CACHE["rate"])
+
+
 @app.get("/api/vast/status")
 async def get_vast_status(user: dict[str, Any] = Depends(get_current_user)):
     cfg = _get_vast_config()
+    fx = await _get_usd_thb_rate()
     if not cfg["api_key"]:
         return {
-            "ok": True, "configured": False, "config": {k: v for k, v in cfg.items() if k != "api_key"},
+            "ok": True, "configured": False, "usd_thb_rate": fx,
+            "config": {k: v for k, v in cfg.items() if k != "api_key"},
             "account": None, "instances": [], "offers": [],
         }
     account = None
@@ -4441,6 +4463,7 @@ async def get_vast_status(user: dict[str, Any] = Depends(get_current_user)):
     return {
         "ok": True,
         "configured": True,
+        "usd_thb_rate": fx,
         "error": err,
         "config": {k: v for k, v in cfg.items() if k != "api_key"},
         "account": account,
