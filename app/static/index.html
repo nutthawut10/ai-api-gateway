@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=25" />
+  <link rel="stylesheet" href="/static/styles.css?v=26" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -183,10 +183,11 @@
       <main class="content">
         <!-- PAGE 1: MONITOR DASHBOARD -->
         <section id="page-dashboard" class="page">
-          <div class="page-head">
+          <div class="vast-hero dash-hero">
             <div>
-              <h2>AI Gateway &amp; App Monitor</h2>
-              <p class="muted small">ติดตามสถานะเซิร์ฟเวอร์, Colab GPU Nodes, ปริมาณทราฟฟิก และ Request Logs แบบเรียลไทม์ (+07)</p>
+              <div class="vast-eyebrow">Real-Time Telemetry · +07</div>
+              <h2 class="vast-title">Monitor Dashboard</h2>
+              <p class="muted small" style="margin:3px 0 0;">ภาพรวมทราฟฟิก, AI Workers, Token Quota และ Request Logs แบบเรียลไทม์</p>
             </div>
             <div class="head-actions">
               <div class="ios-segmented sm" role="tablist">
@@ -199,49 +200,68 @@
                 <span class="ios-switch"></span>
                 <span class="ios-switch-label hide-xs">Live</span>
               </label>
-              <button class="icon-btn" onclick="refreshDashboard(true)" title="รีเฟรช">
-                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
-              </button>
+              <button class="btn btn-ghost btn-sm" onclick="refreshDashboard(true)">รีเฟรช</button>
             </div>
           </div>
 
-          <!-- Bento KPI Row (5 metrics) -->
-          <div class="kpi-grid-5">
-            <div class="bento-card glass kpi-card">
-              <div class="kpi-label">Requests วันนี้</div>
-              <div class="kpi-val tabular" id="kpi-reqs">-</div>
-              <div class="kpi-sub">Total API Calls</div>
+          <!-- Compact KPI Row (5 metrics) -->
+          <div class="kpi-grid-5 dash-kpis">
+            <div class="vast-kpi-card">
+              <div class="vk-label">Requests วันนี้</div>
+              <div class="vk-value tabular" id="kpi-reqs">-</div>
+              <div class="vk-sub">Total API Calls</div>
             </div>
-            <div class="bento-card glass kpi-card">
-              <div class="kpi-label">Active Colab Nodes</div>
-              <div class="kpi-val tabular" id="kpi-nodes">-</div>
-              <div class="kpi-sub" id="kpi-nodes-sub">GPU Workers</div>
+            <div class="vast-kpi-card">
+              <div class="vk-label">Active Nodes</div>
+              <div class="vk-value tabular" id="kpi-nodes">-</div>
+              <div class="vk-sub" id="kpi-nodes-sub">GPU Workers</div>
             </div>
-            <div class="bento-card glass kpi-card">
-              <div class="kpi-label">Success Rate</div>
-              <div class="kpi-val tabular" id="kpi-success">-</div>
-              <div class="kpi-sub">HTTP 2xx Ratio</div>
+            <div class="vast-kpi-card">
+              <div class="vk-label">Success Rate</div>
+              <div class="vk-value tabular" id="kpi-success">-</div>
+              <div class="vk-sub">HTTP 2xx Ratio</div>
             </div>
-            <div class="bento-card glass kpi-card">
-              <div class="kpi-label">Avg Latency</div>
-              <div class="kpi-val tabular" id="kpi-latency">-</div>
-              <div class="kpi-sub">End-to-End ms</div>
+            <div class="vast-kpi-card">
+              <div class="vk-label">Avg Latency</div>
+              <div class="vk-value tabular" id="kpi-latency">-</div>
+              <div class="vk-sub">End-to-End ms</div>
             </div>
-            <div class="bento-card glass kpi-card">
-              <div class="kpi-label">Tokens Used</div>
-              <div class="kpi-val tabular" id="kpi-tokens">-</div>
-              <div class="kpi-sub">Prompt + Completion</div>
+            <div class="vast-kpi-card">
+              <div class="vk-label">Tokens Used</div>
+              <div class="vk-value tabular" id="kpi-tokens">-</div>
+              <div class="vk-sub">Prompt + Completion</div>
             </div>
           </div>
 
-          <!-- Active AI Compute Server Live Monitor Bento Card -->
-          <div class="bento-card glass">
+          <!-- Charts right above the fold -->
+          <div class="charts-grid dash-charts">
+            <div class="bento-card dash-card">
+              <div class="card-head">
+                <h3>Traffic &amp; Error Rate</h3>
+                <span class="badge badge-info" id="chart-range-badge">1h</span>
+              </div>
+              <div class="chart-box" style="height:200px;"><canvas id="chart-traffic"></canvas></div>
+            </div>
+            <div class="bento-card dash-card">
+              <div class="card-head">
+                <h3>Usage by Model</h3>
+                <span class="badge badge-muted">Requests</span>
+              </div>
+              <div class="chart-box" style="height:200px;"><canvas id="chart-models"></canvas></div>
+            </div>
+          </div>
+
+          <div class="section-label">Infrastructure &amp; Workers</div>
+          <div class="bento-card dash-card">
             <div class="card-head wrap-head">
               <div>
                 <h3>Active AI Compute Server</h3>
-                <p class="muted small" id="host-uptime-meta">กำลังดึงสถานะเครื่อง Colab / AI Worker ที่ใช้งานจริง...</p>
+                <p class="muted small" id="host-uptime-meta">กำลังดึงสถานะเครื่องที่ใช้งานจริง...</p>
               </div>
-              <button class="btn btn-ghost btn-pill btn-sm" onclick="loadAppMonitor()">ตรวจสอบทันที</button>
+              <div class="row-gap">
+                <button class="btn btn-ghost btn-xs" onclick="navigate('vast')">Vast.ai Monitor</button>
+                <button class="btn btn-ghost btn-xs" onclick="loadAppMonitor()">ตรวจสอบทันที</button>
+              </div>
             </div>
             <div class="app-monitor-grid">
               <div id="apps-health-list" class="apps-health-list"></div>
@@ -249,70 +269,55 @@
             </div>
           </div>
 
-          <!-- Colab Whisper GPU Monitor & Dedicated Audio Worker Card -->
-          <div class="bento-card glass">
+          <div class="bento-card dash-card">
             <div class="card-head wrap-head">
-              <div>
-                <h3>Colab Whisper GPU Monitor (Audio Transcription)</h3>
-                <p class="muted small">ติดตามงานถอดเสียงสดบน Google Colab Tesla T4 GPU (Batched-16), ดูความคืบหน้า, สั่ง Kill หรือสร้างเครื่อง Colab Whisper แยกเฉพาะงานเสียง</p>
+              <h3>Compute Workers (Live Telemetry)</h3>
+              <div class="row-gap">
+                <button class="btn btn-ghost btn-xs" onclick="navigate('nodes')">จัดการทั้งหมด</button>
+                <button class="btn btn-primary btn-xs admin-only hidden" onclick="navigate('nodes');openCreateNodeModal()">+ เพิ่ม Node</button>
               </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button class="btn btn-primary btn-pill btn-sm" onclick="createDedicatedWhisperNode()">+ สร้างเครื่อง Colab Whisper โดยเฉพาะ</button>
-                <button class="btn btn-ghost btn-pill btn-sm" onclick="loadWhisperMonitor()">รีเฟรชงานเสียง</button>
-              </div>
-            </div>
-            <div id="whisper-monitor-list" style="margin-top:12px;">
-              <p class="muted small">กำลังโหลดรายการงาน Whisper...</p>
-            </div>
-          </div>
-
-          <!-- Local vs Colab Token Limit Monitor Bento Card (v3) -->
-          <div class="bento-card glass">
-            <div class="card-head wrap-head">
-              <div>
-                <h3>Token Limit Monitor (Local LLM vs Colab GPU)</h3>
-                <p class="muted small">ติดตามโควต้า Token รายวันและย้อนหลัง 30 วัน แยกฝั่ง Local PC และ Google Colab (+07)</p>
-              </div>
-              <button class="btn btn-ghost btn-pill btn-sm" onclick="loadTokenMonitor()">รีเฟรชโควต้า</button>
-            </div>
-            <div class="token-split-grid" id="token-split-cards"></div>
-            <div class="chart-box" style="height:190px;margin-top:0.9rem;"><canvas id="chart-tokens-24h"></canvas></div>
-            <div class="table-wrap" style="margin-top:0.85rem;">
-              <table class="data-table">
-                <thead><tr><th>แหล่งที่มา (Node / Key)</th><th>ประเภท</th><th>ใช้ไปวันนี้</th><th>Limit รายวัน</th><th>สัดส่วน</th><th>จัดการ</th></tr></thead>
-                <tbody id="token-breakdown-body"><tr><td colspan="6" class="center muted">กำลังโหลด...</td></tr></tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- Colab GPU Node Live Cards -->
-          <div class="bento-card glass">
-            <div class="card-head wrap-head">
-              <h3>Colab GPU Workers (Live Telemetry)</h3>
-              <button class="btn btn-primary btn-pill btn-sm admin-only hidden" onclick="navigate('nodes');openCreateNodeModal()">+ เพิ่ม Colab Node</button>
             </div>
             <div id="dash-nodes-grid" class="nodes-grid"></div>
           </div>
 
-          <!-- Chart.js Rounded Bento Charts -->
-          <div class="charts-grid">
-            <div class="bento-card glass">
-              <div class="card-head">
-                <h3>Traffic &amp; Error Rate</h3>
-                <span class="badge badge-info" id="chart-range-badge">1h</span>
+          <div class="section-label">Quotas &amp; Audio Jobs</div>
+          <div class="dash-split-2">
+            <div class="bento-card dash-card">
+              <div class="card-head wrap-head">
+                <div>
+                  <h3>Token Limit Monitor</h3>
+                  <p class="muted small">โควต้ารายวัน Local vs Colab (+07)</p>
+                </div>
+                <button class="btn btn-ghost btn-xs" onclick="loadTokenMonitor()">รีเฟรช</button>
               </div>
-              <div class="chart-box"><canvas id="chart-traffic"></canvas></div>
+              <div class="token-split-grid" id="token-split-cards"></div>
+              <div class="chart-box" style="height:155px;margin-top:0.75rem;"><canvas id="chart-tokens-24h"></canvas></div>
+              <div class="table-wrap" style="margin-top:0.75rem;">
+                <table class="data-table">
+                  <thead><tr><th>แหล่งที่มา</th><th>ประเภท</th><th>ใช้ไป</th><th>Limit</th><th>สัดส่วน</th><th>จัดการ</th></tr></thead>
+                  <tbody id="token-breakdown-body"><tr><td colspan="6" class="center muted">กำลังโหลด...</td></tr></tbody>
+                </table>
+              </div>
             </div>
-            <div class="bento-card glass">
-              <div class="card-head">
-                <h3>Usage by Model</h3>
-                <span class="badge badge-muted">Requests</span>
+
+            <div class="bento-card dash-card">
+              <div class="card-head wrap-head">
+                <div>
+                  <h3>Colab Whisper Monitor</h3>
+                  <p class="muted small">งานถอดเสียงสดบน Colab GPU</p>
+                </div>
+                <div class="row-gap">
+                  <button class="btn btn-primary btn-xs" onclick="createDedicatedWhisperNode()">+ สร้าง Whisper</button>
+                  <button class="btn btn-ghost btn-xs" onclick="loadWhisperMonitor()">รีเฟรช</button>
+                </div>
               </div>
-              <div class="chart-box"><canvas id="chart-models"></canvas></div>
+              <div id="whisper-monitor-list" style="margin-top:8px;">
+                <p class="muted small">กำลังโหลดรายการงาน Whisper...</p>
+              </div>
             </div>
           </div>
 
-          <!-- Live Request Logs Table -->
+          <div class="section-label">Live Request Logs</div>
           <div class="bento-card glass">
             <div class="card-head wrap-head">
               <h3>Live Request Logs</h3>

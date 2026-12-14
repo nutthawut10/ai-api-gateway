@@ -2353,3 +2353,63 @@ input:focus, select:focus, textarea:focus {
   background: var(--text-1) !important;
   min-width: 2px;
 }
+
+/* =====================================================================
+   v7 Compact Whole-App Density & Modern Dashboard Grid
+   ===================================================================== */
+.content {
+  padding: 16px 22px 32px !important;
+  gap: 12px !important;
+}
+.page { gap: 12px !important; }
+.vast-hero, .page-head { margin-bottom: 12px !important; }
+.vast-title, .page-head h2 { font-size: 21px !important; }
+.section-label { margin: 14px 0 6px !important; }
+
+.bento-card, .dash-card {
+  padding: 14px 16px !important;
+  margin-bottom: 0 !important;
+}
+.card-head { margin-bottom: 10px !important; }
+.card-head h3 { font-size: 14px !important; font-weight: 600 !important; margin: 0 !important; }
+
+.vast-kpi-grid, .dash-kpis {
+  gap: 10px !important;
+  margin-bottom: 12px !important;
+}
+.vast-kpi-card { padding: 12px 14px !important; }
+.vk-value { font-size: 20px !important; }
+
+.dash-charts { gap: 12px !important; }
+.dash-split-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+/* Compact Tables Everywhere */
+.data-table th {
+  padding: 7px 10px !important;
+  font-size: 10.5px !important;
+}
+.data-table td {
+  padding: 8px 10px !important;
+  font-size: 12.5px !important;
+}
+
+/* Compact Form Rhythm */
+input, select, textarea { font-size: 13px !important; }
+.btn-xs { padding: 4px 8px !important; font-size: 11.5px !important; }
+.btn-sm { padding: 6px 11px !important; font-size: 12.5px !important; }
+
+@media (max-width: 1060px) {
+  .dash-split-2 { grid-template-columns: 1fr; }
+}
+@media (max-width: 900px) {
+  .content { padding: 12px 12px 84px !important; }
+  .dash-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+}
+@media (max-width: 520px) {
+  .dash-kpis { grid-template-columns: 1fr !important; }
+}
