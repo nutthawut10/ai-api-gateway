@@ -3120,6 +3120,7 @@ async function saveComputeGuard() {
 
 // ==================== Vast.ai Live Monitoring ====================
 let _vastMonitorChart = null;
+let _vastHwChart = null;
 let _vastPollTimer = null;
 
 function toggleVastAutoPoll() {
@@ -3162,7 +3163,34 @@ async function loadVastMonitor() {
       const ink = dark ? '#e4e4e7' : '#18181b';
       const muted = dark ? '#71717a' : '#a1a1aa';
       const grid = dark ? 'rgba(255,255,255,0.06)' : 'rgba(9,9,11,0.06)';
-      const labels = hist.length ? hist.map(h => h.label) : [new Date().toTimeString().slice(0, 5)];
+      const labels = hist.length ? hist.map(h => h.label) : [new Date().toTimeString().slice(0, 8)];
+      const hwCanvas = $('vast-hw-chart');
+      if (hwCanvas) {
+        if (_vastHwChart) { _vastHwChart.destroy(); _vastHwChart = null; }
+        const cpuData = hist.length ? hist.map(h => Number(h.cpu_pct ?? 0)) : [0];
+        const ramData = hist.length ? hist.map(h => Number(h.ram_pct ?? 0)) : [0];
+        const gpuData = hist.length ? hist.map(h => Number(h.gpu_util ?? 0)) : [0];
+        _vastHwChart = new Chart(hwCanvas.getContext('2d'), {
+          type: 'line',
+          data: {
+            labels,
+            datasets: [
+              { label: 'CPU %', data: cpuData, borderColor: '#2563eb', backgroundColor: 'rgba(37,99,235,0.06)', borderWidth: 1.8, tension: 0.25, fill: false, pointRadius: hist.length <= 2 ? 3 : 1 },
+              { label: 'RAM %', data: ramData, borderColor: '#16a34a', backgroundColor: 'rgba(22,163,74,0.06)', borderWidth: 1.8, tension: 0.25, fill: false, pointRadius: hist.length <= 2 ? 3 : 1 },
+              { label: 'GPU %', data: gpuData, borderColor: ink, backgroundColor: dark ? 'rgba(255,255,255,0.05)' : 'rgba(9,9,11,0.05)', borderWidth: 1.6, borderDash: [4, 3], tension: 0.25, fill: true, pointRadius: 0 },
+            ],
+          },
+          options: {
+            responsive: true, maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: { legend: { labels: { color: ink, font: { size: 11 } } } },
+            scales: {
+              x: { ticks: { color: muted, maxTicksLimit: 7 }, grid: { color: grid } },
+              y: { min: 0, max: 100, ticks: { color: muted, maxTicksLimit: 6, callback: v => `${v}%` }, grid: { color: grid } },
+            },
+          },
+        });
+      }
       const creditData = hist.length ? hist.map(h => Number((h.credit_usd * fx).toFixed(2))) : [s ? s.credit_thb : 0];
       const rateData = hist.length ? hist.map(h => Number((h.total_dph_usd * fx).toFixed(2))) : [s ? s.total_dph_thb : 0];
       _vastMonitorChart = new Chart(canvas.getContext('2d'), {

@@ -4487,20 +4487,31 @@ def _load_vast_history() -> list[dict[str, Any]]:
         return []
 
 
-def _record_vast_snapshot(credit_usd: float, total_dph_usd: float, running_count: int, cheapest_dph_usd: float) -> list[dict[str, Any]]:
+def _record_vast_snapshot(
+    credit_usd: float,
+    total_dph_usd: float,
+    running_count: int,
+    cheapest_dph_usd: float,
+    cpu_pct: float = 0.0,
+    ram_pct: float = 0.0,
+    gpu_util: float = 0.0,
+) -> list[dict[str, Any]]:
     hist = _load_vast_history()
     now_ts = int(time.time())
-    if hist and (now_ts - int(hist[-1].get("ts") or 0)) < 60:
+    if hist and (now_ts - int(hist[-1].get("ts") or 0)) < 10:
         return hist
     hist.append({
         "ts": now_ts,
-        "label": now_dt().strftime("%H:%M"),
+        "label": now_dt().strftime("%H:%M:%S"),
         "credit_usd": round(credit_usd, 4),
         "total_dph_usd": round(total_dph_usd, 4),
         "running_count": running_count,
         "cheapest_dph_usd": round(cheapest_dph_usd, 4),
+        "cpu_pct": round(float(cpu_pct or 0.0), 1),
+        "ram_pct": round(float(ram_pct or 0.0), 1),
+        "gpu_util": round(float(gpu_util or 0.0), 1),
     })
-    hist = hist[-96:]
+    hist = hist[-120:]
     set_setting(VAST_HISTORY_KEY, json.dumps(hist))
     return hist
 
@@ -4599,7 +4610,15 @@ async def get_vast_monitor(_: dict[str, Any] = Depends(get_current_user)):
         if not i.get("worker_online"):
             alerts.append({"level": "warning", "msg": f"Instance #{i['id']} ({i['label']}) กำลังรันและคิดค่าเช่า ฿{i['dph_thb']}/ชม. แต่ worker ยังไม่เชื่อมต่อ"})
 
-    history = _record_vast_snapshot(credit_usd, total_dph_usd, len(running), cheapest_usd) if account is not None else _load_vast_history()
+    primary_run = running[0] if running else {}
+    p_cpu = float(primary_run.get("live_cpu_pct") or primary_run.get("cpu_util") or 0.0)
+    p_ram = float(primary_run.get("live_ram_pct") or 0.0)
+    p_gpu = float(primary_run.get("gpu_util") or 0.0)
+    history = (
+        _record_vast_snapshot(credit_usd, total_dph_usd, len(running), cheapest_usd, p_cpu, p_ram, p_gpu)
+        if account is not None
+        else _load_vast_history()
+    )
     return {
         "ok": True,
         "configured": True,
