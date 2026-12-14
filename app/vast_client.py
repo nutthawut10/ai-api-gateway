@@ -128,7 +128,8 @@ async def create_instance(
         body["env"] = env
     async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
         r = await client.put(f"{VAST_API_BASE}/v0/asks/{int(offer_id)}/", headers=_headers(api_key), json=body)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            raise RuntimeError(f"Vast.ai HTTP {r.status_code}: {r.text[:400]}")
         return r.json()
 
 

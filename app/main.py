@@ -4512,10 +4512,11 @@ def save_vast_config(payload: VastConfigIn, _: dict[str, Any] = Depends(require_
 
 @app.post("/api/vast/instances/launch")
 async def launch_vast_instance(payload: VastLaunchIn, _: dict[str, Any] = Depends(require_admin)):
+    import secrets as _secrets
     cfg = _get_vast_config()
     if not cfg["api_key"]:
         raise HTTPException(status_code=400, detail="ยังไม่ได้ตั้งค่า Vast.ai API Key")
-    raw_secret = "ndsec_" + secrets.token_urlsafe(32)
+    raw_secret = "ndsec_" + _secrets.token_urlsafe(32)
     shash = hash_token(raw_secret)
     node_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", payload.label.strip()).strip("-") or f"vast-{payload.offer_id}"
     with db_session() as conn:
