@@ -40,15 +40,26 @@ async def list_instances(api_key: str) -> list[dict[str, Any]]:
     raw = data.get("instances") if isinstance(data, dict) else []
     out: list[dict[str, Any]] = []
     for inst in raw or []:
+        gpu_ram_mb = float(inst.get("gpu_ram") or 0)
+        cpu_ram_mb = float(inst.get("cpu_ram") or 0)
         out.append({
             "id": inst.get("id"),
             "label": inst.get("label") or f"vast-{inst.get('id')}",
             "gpu_name": inst.get("gpu_name") or "",
             "num_gpus": int(inst.get("num_gpus") or 1),
-            "vram_gb": round(float(inst.get("gpu_ram") or 0) / 1024.0, 1),
+            "vram_gb": round(gpu_ram_mb / 1024.0, 1),
+            "ram_gb": round(cpu_ram_mb / 1024.0, 1),
             "status": inst.get("actual_status") or inst.get("cur_state") or "unknown",
+            "status_msg": str(inst.get("status_msg") or "")[:180],
             "dph_total": round(float(inst.get("dph_total") or 0.0), 4),
             "disk_space_gb": round(float(inst.get("disk_space") or 0.0), 1),
+            "disk_usage_gb": round(float(inst.get("disk_usage") or 0.0), 1),
+            "gpu_util": round(float(inst.get("gpu_util") or 0.0), 1) if inst.get("gpu_util") is not None else None,
+            "gpu_temp": round(float(inst.get("gpu_temp") or 0.0), 0) if inst.get("gpu_temp") is not None else None,
+            "cpu_util": round(float(inst.get("cpu_util") or 0.0), 1) if inst.get("cpu_util") is not None else None,
+            "inet_down_mbps": round(float(inst.get("inet_down") or 0.0), 0),
+            "inet_up_mbps": round(float(inst.get("inet_up") or 0.0), 0),
+            "duration_s": int(inst.get("duration") or 0),
             "image": inst.get("image_uuid") or "",
             "geolocation": inst.get("geolocation") or "",
             "ssh_host": inst.get("ssh_host") or "",

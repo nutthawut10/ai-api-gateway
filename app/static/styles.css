@@ -2288,3 +2288,27 @@ input:focus, select:focus, textarea:focus {
 @media (max-width: 900px) {
   .main-area { margin-left: 0 !important; }
 }
+
+/* Vast.ai Live Monitoring Card (v6.2) */
+.vast-monitor-card { padding: 16px 18px; }
+.vast-mon-stats {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px; padding-bottom: 14px; margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.vm-item { display: flex; flex-direction: column; gap: 2px; }
+.vm-lbl { font-size: 11px; font-weight: 500; color: var(--text-3); }
+.vm-item strong { font-size: 17px; font-weight: 600; color: var(--text-1); letter-spacing: -0.015em; }
+.vm-item small { font-size: 11.5px; }
+.vast-mon-chart-box { position: relative; height: 190px; }
+.vast-alert-bar {
+  padding: 9px 14px; border-radius: 8px; margin-bottom: 10px; font-size: 12.5px; font-weight: 500;
+  border: 1px solid var(--border);
+}
+.vast-alert-bar.is-warn { background: rgba(217,119,6,0.08); border-color: rgba(217,119,6,0.22); color: #b45309; }
+.vast-alert-bar.is-danger { background: rgba(220,38,38,0.08); border-color: rgba(220,38,38,0.22); color: #b91c1c; }
+[data-theme="dark"] .vast-alert-bar.is-warn { color: #fcd34d; }
+[data-theme="dark"] .vast-alert-bar.is-danger { color: #fca5a5; }
+@media (max-width: 760px) {
+  .vast-mon-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

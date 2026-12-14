@@ -4472,6 +4472,121 @@ async def get_vast_status(user: dict[str, Any] = Depends(get_current_user)):
     }
 
 
+VAST_HISTORY_KEY = "vast_monitor_history_json"
+
+
+def _load_vast_history() -> list[dict[str, Any]]:
+    raw = get_setting(VAST_HISTORY_KEY, "")
+    if not raw:
+        return []
+    try:
+        arr = json.loads(raw)
+        return arr if isinstance(arr, list) else []
+    except Exception:
+        return []
+
+
+def _record_vast_snapshot(credit_usd: float, total_dph_usd: float, running_count: int, cheapest_dph_usd: float) -> list[dict[str, Any]]:
+    hist = _load_vast_history()
+    now_ts = int(time.time())
+    if hist and (now_ts - int(hist[-1].get("ts") or 0)) < 60:
+        return hist
+    hist.append({
+        "ts": now_ts,
+        "label": now_dt().strftime("%H:%M"),
+        "credit_usd": round(credit_usd, 4),
+        "total_dph_usd": round(total_dph_usd, 4),
+        "running_count": running_count,
+        "cheapest_dph_usd": round(cheapest_dph_usd, 4),
+    })
+    hist = hist[-96:]
+    set_setting(VAST_HISTORY_KEY, json.dumps(hist))
+    return hist
+
+
+@app.get("/api/vast/monitor")
+async def get_vast_monitor(_: dict[str, Any] = Depends(get_current_user)):
+    cfg = _get_vast_config()
+    fx = await _get_usd_thb_rate()
+    if not cfg["api_key"]:
+        return {
+            "ok": True, "configured": False, "usd_thb_rate": fx,
+            "summary": None, "instances": [], "alerts": [], "history": _load_vast_history(),
+        }
+    err = ""
+    account = None
+    instances: list[dict[str, Any]] = []
+    offers: list[dict[str, Any]] = []
+    try:
+        account, instances, offers = await asyncio.gather(
+            _vast.get_user_info(cfg["api_key"]),
+            _vast.list_instances(cfg["api_key"]),
+            _vast.search_offers(
+                cfg["api_key"], gpu_name=cfg["default_gpu"],
+                min_vram_gb=cfg["min_vram_gb"], max_price=cfg["max_price"], limit=6,
+            ),
+        )
+    except Exception as e:
+        err = str(e)
+
+    # Match Vast instances with gateway WS nodes
+    with db_session() as conn:
+        vast_nodes = [dict(r) for r in conn.execute("SELECT id, node_name, status, gpu_name, vram_used_mb, vram_total_mb, last_heartbeat_at FROM colab_nodes WHERE node_type='vast'").fetchall()]
+    node_by_name = {str(n["node_name"]): n for n in vast_nodes}
+    workers_online = 0
+    for inst in instances:
+        matched = node_by_name.get(str(inst.get("label") or ""))
+        ws_on = bool(matched and node_ws_registry.is_online(int(matched["id"])))
+        if ws_on:
+            workers_online += 1
+        inst["worker_online"] = ws_on
+        inst["worker_node_name"] = matched["node_name"] if matched else ""
+        inst["dph_thb"] = round(float(inst.get("dph_total") or 0) * fx, 2)
+
+    running = [i for i in instances if i.get("status") == "running"]
+    total_dph_usd = round(sum(float(i.get("dph_total") or 0) for i in running), 4)
+    total_dph_thb = round(total_dph_usd * fx, 2)
+    credit_usd = float((account or {}).get("credit") or 0.0)
+    credit_thb = round(credit_usd * fx, 2)
+    cheapest_usd = float(offers[0]["dph_total"]) if offers else 0.0
+    est_hours = round(credit_usd / total_dph_usd, 1) if total_dph_usd > 0 else (round(credit_usd / cheapest_usd, 1) if cheapest_usd > 0 else 0.0)
+
+    alerts: list[dict[str, str]] = []
+    if account is not None and credit_usd < 2.0:
+        alerts.append({"level": "danger", "msg": f"เครดิต Vast.ai เหลือน้อยมาก (${credit_usd:.2f} / ฿{credit_thb:.2f}) — กรุณาเติมเครดิตก่อนเครื่องหยุด"})
+    elif account is not None and credit_usd < 5.0:
+        alerts.append({"level": "warning", "msg": f"เครดิต Vast.ai ต่ำกว่า $5 (${credit_usd:.2f} / ฿{credit_thb:.2f})"})
+    for i in running:
+        if not i.get("worker_online"):
+            alerts.append({"level": "warning", "msg": f"Instance #{i['id']} ({i['label']}) กำลังรันและคิดค่าเช่า ฿{i['dph_thb']}/ชม. แต่ worker ยังไม่เชื่อมต่อ"})
+
+    history = _record_vast_snapshot(credit_usd, total_dph_usd, len(running), cheapest_usd) if account is not None else _load_vast_history()
+    return {
+        "ok": True,
+        "configured": True,
+        "error": err,
+        "usd_thb_rate": fx,
+        "summary": {
+            "credit_usd": round(credit_usd, 4),
+            "credit_thb": credit_thb,
+            "email": (account or {}).get("email") or "",
+            "running_count": len(running),
+            "total_instances": len(instances),
+            "workers_online": workers_online,
+            "total_dph_usd": total_dph_usd,
+            "total_dph_thb": total_dph_thb,
+            "daily_burn_thb": round(total_dph_thb * 24, 2),
+            "monthly_burn_thb": round(total_dph_thb * 24 * 30, 0),
+            "cheapest_dph_usd": cheapest_usd,
+            "cheapest_dph_thb": round(cheapest_usd * fx, 2),
+            "est_hours_remaining": est_hours,
+        },
+        "instances": instances,
+        "alerts": alerts,
+        "history": history,
+    }
+
+
 @app.get("/api/vast/offers")
 async def get_vast_offers(
     gpu: str = "A100 SXM4",

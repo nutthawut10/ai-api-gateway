@@ -2940,6 +2940,7 @@ async function loadVastPage() {
     }
 
     renderDramaJobs(jobsRes.jobs || []);
+    loadVastMonitor();
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -3115,4 +3116,115 @@ async function saveComputeGuard() {
   } catch (err) {
     toast(err.message, 'error');
   }
+}
+
+// ==================== Vast.ai Live Monitoring ====================
+let _vastMonitorChart = null;
+let _vastPollTimer = null;
+
+function toggleVastAutoPoll() {
+  if (_vastPollTimer) { clearInterval(_vastPollTimer); _vastPollTimer = null; }
+  if ($('vast-auto-poll')?.checked) {
+    _vastPollTimer = setInterval(() => {
+      if (state.currentPage === 'vast') loadVastMonitor();
+      else { clearInterval(_vastPollTimer); _vastPollTimer = null; }
+    }, 15000);
+  }
+}
+
+async function loadVastMonitor() {
+  const statsEl = $('vast-monitor-stats');
+  const alertsEl = $('vast-alerts-wrap');
+  try {
+    const res = await api('/api/vast/monitor');
+    const s = res.summary;
+    const fx = Number(res.usd_thb_rate || 34.0);
+    const alerts = res.alerts || [];
+    if (alertsEl) {
+      alertsEl.innerHTML = alerts.map(a => `
+        <div class="vast-alert-bar ${a.level === 'danger' ? 'is-danger' : 'is-warn'}">${esc(a.msg)}</div>
+      `).join('');
+    }
+    if (statsEl && s) {
+      statsEl.innerHTML = `
+        <div class="vm-item"><span class="vm-lbl">Burn Rate</span><strong class="tabular">฿${s.total_dph_thb.toFixed(2)}/ชม.</strong><small class="muted">$${s.total_dph_usd.toFixed(3)}/hr</small></div>
+        <div class="vm-item"><span class="vm-lbl">คาดการณ์รายวัน</span><strong class="tabular">฿${s.daily_burn_thb.toLocaleString('th-TH', { maximumFractionDigits: 0 })}/วัน</strong><small class="muted">${s.running_count > 0 ? `≈ ฿${Number(s.monthly_burn_thb).toLocaleString('th-TH')}/เดือน` : 'ยังไม่มีเครื่องรัน'}</small></div>
+        <div class="vm-item"><span class="vm-lbl">ชั่วโมงคงเหลือ (Runway)</span><strong class="tabular">${s.est_hours_remaining ? s.est_hours_remaining + ' ชม.' : '—'}</strong><small class="muted">จากเครดิต ฿${s.credit_thb.toFixed(2)}</small></div>
+        <div class="vm-item"><span class="vm-lbl">Worker Connected</span><strong class="tabular">${s.workers_online} / ${s.running_count}</strong><small class="muted">${s.running_count > 0 ? 'WS Gateway' : 'Standby'}</small></div>
+      `;
+    }
+    // Render Chart.js credit & burn rate chart
+    const hist = res.history || [];
+    const canvas = $('vast-monitor-chart');
+    if (canvas && typeof Chart !== 'undefined') {
+      if (_vastMonitorChart) { _vastMonitorChart.destroy(); _vastMonitorChart = null; }
+      const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+      const ink = dark ? '#e4e4e7' : '#18181b';
+      const muted = dark ? '#71717a' : '#a1a1aa';
+      const grid = dark ? 'rgba(255,255,255,0.06)' : 'rgba(9,9,11,0.06)';
+      const labels = hist.length ? hist.map(h => h.label) : [new Date().toTimeString().slice(0, 5)];
+      const creditData = hist.length ? hist.map(h => Number((h.credit_usd * fx).toFixed(2))) : [s ? s.credit_thb : 0];
+      const rateData = hist.length ? hist.map(h => Number((h.total_dph_usd * fx).toFixed(2))) : [s ? s.total_dph_thb : 0];
+      _vastMonitorChart = new Chart(canvas.getContext('2d'), {
+        type: 'line',
+        data: {
+          labels,
+          datasets: [
+            {
+              label: 'เครดิตคงเหลือ (฿)',
+              data: creditData,
+              borderColor: ink,
+              backgroundColor: dark ? 'rgba(255,255,255,0.06)' : 'rgba(9,9,11,0.05)',
+              borderWidth: 1.8, tension: 0.25, fill: true, pointRadius: hist.length <= 2 ? 3 : 1.5, yAxisID: 'y',
+            },
+            {
+              label: 'ค่าเช่า (฿/ชม.)',
+              data: rateData,
+              borderColor: muted,
+              borderDash: [4, 3],
+              borderWidth: 1.5, tension: 0.2, fill: false, pointRadius: 0, yAxisID: 'y1',
+            },
+          ],
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: { legend: { labels: { color: ink, font: { size: 11 } } } },
+          scales: {
+            x: { ticks: { color: muted, maxTicksLimit: 8 }, grid: { color: grid } },
+            y: { position: 'left', ticks: { color: muted, callback: v => `฿${v}` }, grid: { color: grid } },
+            y1: { position: 'right', beginAtZero: true, ticks: { color: muted, callback: v => `฿${v}` }, grid: { drawOnChartArea: false } },
+          },
+        },
+      });
+    }
+    // Enrich active instances table with live GPU util, temp & WS badge
+    const insts = res.instances || [];
+    const instWrap = $('vast-instances-wrap');
+    const isAdmin = state.user?.role === 'admin';
+    if (instWrap && insts.length) {
+      instWrap.innerHTML = `
+        <div class="table-wrap"><table class="data-table">
+          <thead><tr><th>ID / Label</th><th>GPU / VRAM</th><th>Util / Temp</th><th>Status</th><th>Worker</th><th style="text-align:right;">Rate</th><th>Actions</th></tr></thead>
+          <tbody>${insts.map(x => `
+            <tr>
+              <td><strong class="mono">${esc(x.label)}</strong><div class="muted small">#${x.id}${x.geolocation ? ` · ${esc(x.geolocation)}` : ''}</div></td>
+              <td class="small"><strong>${esc(x.gpu_name)}</strong><div class="muted">${x.vram_gb} GB VRAM · ${x.disk_usage_gb || 0}/${x.disk_space_gb} GB Disk</div></td>
+              <td class="tabular small">${x.gpu_util !== null ? `${x.gpu_util}%` : '—'}${x.gpu_temp !== null ? ` · ${x.gpu_temp}°C` : ''}<div class="muted">${x.cpu_util !== null ? `CPU ${x.cpu_util}%` : ''}</div></td>
+              <td><span class="badge ${x.status === 'running' ? 'badge-success' : 'badge-muted'}">${esc(x.status)}</span>${x.status_msg ? `<div class="muted small" style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(x.status_msg)}">${esc(x.status_msg)}</div>` : ''}</td>
+              <td><span class="badge ${x.worker_online ? 'badge-success' : 'badge-muted'}">${x.worker_online ? 'WS Online' : 'Offline'}</span></td>
+              <td class="mono tabular" style="text-align:right;"><strong>฿${Number(x.dph_thb || 0).toFixed(2)}</strong>/ชม.<div class="muted small">$${Number(x.dph_total).toFixed(3)}/hr</div></td>
+              <td>${isAdmin ? `
+                <div class="row-gap">
+                  ${x.status === 'running'
+                    ? `<button class="btn btn-ghost btn-xs" onclick="vastAction(${x.id}, 'stop')">Stop</button>`
+                    : `<button class="btn btn-primary btn-xs" onclick="vastAction(${x.id}, 'start')">Start</button>`}
+                  <button class="btn btn-danger-ghost btn-xs" onclick="vastAction(${x.id}, 'destroy')">Destroy</button>
+                </div>` : '—'}
+              </td>
+            </tr>`).join('')}
+          </tbody>
+        </table></div>`;
+    }
+  } catch {}
 }
