@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=21" />
+  <link rel="stylesheet" href="/static/styles.css?v=22" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -85,7 +85,10 @@
         <div class="sidebar-header">
           <div class="brand-row">
             <div>
-              <div class="brand-title">AI Gateway</div>
+              <div class="brand-title-row">
+                <span class="brand-title">AI Gateway</span>
+                <span class="nav-live-pill"><span class="nav-live-dot"></span>Live</span>
+              </div>
               <div class="brand-sub">ai.nutthawut.dev</div>
             </div>
           </div>
@@ -96,20 +99,48 @@
 
         <nav class="sidebar-nav" aria-label="เมนูหลัก">
           <div class="nav-group">
-            <div class="nav-group-label">Workspace</div>
-            <button class="nav-item" data-page="chat" onclick="navigate('chat')"><span>AI Chatbot</span></button>
-            <button class="nav-item active" data-page="dashboard" onclick="navigate('dashboard')"><span>Monitor Dashboard</span></button>
+            <div class="nav-group-label">Overview</div>
+            <button class="nav-item active" data-page="dashboard" onclick="navigate('dashboard')">
+              <span class="nav-label">Monitor Dashboard</span>
+            </button>
+            <button class="nav-item" data-page="chat" onclick="navigate('chat')">
+              <span class="nav-label">AI Chatbot</span>
+            </button>
           </div>
+
+          <div class="nav-divider"></div>
+
           <div class="nav-group">
-            <div class="nav-group-label">Infrastructure</div>
-            <button class="nav-item" data-page="nodes" onclick="navigate('nodes')"><span>Compute &amp; Providers</span></button>
-            <button class="nav-item" data-page="vast" onclick="navigate('vast')"><span>Vast.ai &amp; Drama 4K</span></button>
-            <button class="nav-item" data-page="keys" onclick="navigate('keys')"><span>API Keys &amp; Quota</span></button>
+            <div class="nav-group-label">Compute &amp; GPU</div>
+            <button class="nav-item" data-page="nodes" onclick="navigate('nodes')">
+              <span class="nav-label">Providers &amp; Nodes</span>
+              <span class="nav-tag">LLM</span>
+            </button>
+            <button class="nav-item" data-page="vast" onclick="navigate('vast')">
+              <span class="nav-label">Vast.ai &amp; Drama</span>
+              <span class="nav-tag">4K</span>
+            </button>
           </div>
+
+          <div class="nav-divider"></div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Developer</div>
+            <button class="nav-item" data-page="keys" onclick="navigate('keys')">
+              <span class="nav-label">API Keys &amp; Quota</span>
+            </button>
+            <button class="nav-item" data-page="guide" onclick="navigate('guide')">
+              <span class="nav-label">คู่มือการใช้งาน</span>
+            </button>
+          </div>
+
+          <div class="nav-divider"></div>
+
           <div class="nav-group">
             <div class="nav-group-label">System</div>
-            <button class="nav-item" data-page="settings" onclick="navigate('settings')"><span>Settings &amp; Admin</span></button>
-            <button class="nav-item" data-page="guide" onclick="navigate('guide')"><span>คู่มือการใช้งาน</span></button>
+            <button class="nav-item" data-page="settings" onclick="navigate('settings')">
+              <span class="nav-label">Settings &amp; Admin</span>
+            </button>
           </div>
         </nav>
       </div>
