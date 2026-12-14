@@ -4542,6 +4542,44 @@ async def get_vast_monitor(_: dict[str, Any] = Depends(get_current_user)):
         inst["worker_online"] = ws_on
         inst["worker_node_name"] = matched["node_name"] if matched else ""
         inst["dph_thb"] = round(float(inst.get("dph_total") or 0) * fx, 2)
+        inst["vram_used_mb"] = int((matched or {}).get("vram_used_mb") or 0)
+        inst["vram_total_mb"] = int((matched or {}).get("vram_total_mb") or (float(inst.get("vram_gb") or 0) * 1024))
+        inst["live_ram_used_gb"] = None
+        inst["live_ram_total_gb"] = inst.get("ram_gb") or None
+        inst["live_ram_pct"] = None
+        inst["live_cpu_pct"] = inst.get("cpu_util")
+        inst["live_cpu_cores"] = None
+        # Pull real-time CPU / RAM / GPU / Disk directly from the running worker without restarting it
+        if ws_on and matched:
+            try:
+                cmd = (
+                    "python3 -c \"import json,os,subprocess,shutil;"
+                    "m={};"
+                    "[m.__setitem__(l.split(':')[0],int(l.split()[1])) for l in open('/proc/meminfo') if ':' in l and l.split()[1].isdigit()];"
+                    "rt=m.get('MemTotal',0)/1048576;ra=m.get('MemAvailable',m.get('MemFree',0))/1048576;ru=max(0.0,rt-ra);"
+                    "c=os.cpu_count() or 1;ld=float(open('/proc/loadavg').read().split()[0]);"
+                    "d={'cpu_cores':c,'cpu_pct':round(min(100.0,ld/c*100),1),'ram_used_gb':round(ru,2),'ram_total_gb':round(rt,2),'ram_pct':round(ru/rt*100,1) if rt>0 else 0};"
+                    "du=shutil.disk_usage('/');d['disk_used_gb']=round(du.used/1073741824,1);d['disk_total_gb']=round(du.total/1073741824,1);"
+                    "g=subprocess.check_output(['nvidia-smi','--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu','--format=csv,noheader,nounits'],text=True,timeout=2).strip().splitlines()[0].split(',');"
+                    "d.update({'gpu_util':float(g[0]),'vram_used_mb':int(float(g[1])),'vram_total_mb':int(float(g[2])),'gpu_temp':int(float(g[3]))});"
+                    "print(json.dumps(d))\""
+                )
+                r_live = await node_ws_registry.call(int(matched["id"]), "exec_cmd", {"command": cmd}, timeout=6.0)
+                if r_live and r_live.get("stdout"):
+                    d = json.loads(str(r_live["stdout"]).strip().splitlines()[-1])
+                    inst["live_cpu_cores"] = d.get("cpu_cores")
+                    inst["live_cpu_pct"] = d.get("cpu_pct")
+                    inst["live_ram_used_gb"] = d.get("ram_used_gb")
+                    inst["live_ram_total_gb"] = d.get("ram_total_gb")
+                    inst["live_ram_pct"] = d.get("ram_pct")
+                    inst["gpu_util"] = d.get("gpu_util", inst.get("gpu_util"))
+                    inst["gpu_temp"] = d.get("gpu_temp", inst.get("gpu_temp"))
+                    inst["vram_used_mb"] = d.get("vram_used_mb", inst["vram_used_mb"])
+                    inst["vram_total_mb"] = d.get("vram_total_mb", inst["vram_total_mb"])
+                    if d.get("disk_used_gb") is not None:
+                        inst["disk_usage_gb"] = d["disk_used_gb"]
+            except Exception as e:
+                logger.warning("Vast live telemetry fetch failed for node %s: %s", matched["id"], e)
 
     running = [i for i in instances if i.get("status") == "running"]
     total_dph_usd = round(sum(float(i.get("dph_total") or 0) for i in running), 4)

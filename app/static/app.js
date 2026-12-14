@@ -3198,19 +3198,53 @@ async function loadVastMonitor() {
         },
       });
     }
-    // Enrich active instances table with live GPU util, temp & WS badge
+    // Live Hardware Bars (CPU, RAM, GPU Util, VRAM) for primary running instance
     const insts = res.instances || [];
+    const primary = insts.find(x => x.status === 'running') || null;
+    const hwEl = $('vast-hw-bars');
+    if (hwEl) {
+      if (primary) {
+        const cpuPct = Number(primary.live_cpu_pct ?? primary.cpu_util ?? 0);
+        const ramUsed = primary.live_ram_used_gb;
+        const ramTot = primary.live_ram_total_gb || primary.ram_gb || 0;
+        const ramPct = Number(primary.live_ram_pct ?? (ramUsed != null && ramTot ? (ramUsed / ramTot) * 100 : 0));
+        const gpuPct = Number(primary.gpu_util ?? 0);
+        const vUsed = Number(primary.vram_used_mb || 0);
+        const vTot = Number(primary.vram_total_mb || 0);
+        const vPct = vTot > 0 ? Math.round((vUsed / vTot) * 1000) / 10 : 0;
+        const diskUsed = Number(primary.disk_usage_gb || 0);
+        const diskTot = Number(primary.disk_space_gb || 0);
+        const diskPct = diskTot > 0 ? Math.round((diskUsed / diskTot) * 1000) / 10 : 0;
+        const bar = (lbl, val, pct) => `
+          <div class="vhw-item">
+            <div class="vhw-head"><span>${lbl}</span><strong class="tabular">${val}</strong></div>
+            <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, Math.max(0, pct))}%;"></div></div>
+          </div>`;
+        hwEl.innerHTML = [
+          bar(`CPU${primary.live_cpu_cores ? ` (${primary.live_cpu_cores} cores)` : ''}`, `${cpuPct.toFixed(1)}%`, cpuPct),
+          bar('RAM', ramUsed != null ? `${ramUsed} / ${ramTot} GB (${ramPct.toFixed(1)}%)` : (ramTot ? `${ramTot} GB total` : '—'), ramPct),
+          bar(`GPU${primary.gpu_temp != null ? ` · ${primary.gpu_temp}°C` : ''}`, `${gpuPct.toFixed(1)}%`, gpuPct),
+          bar('VRAM', vTot > 0 ? `${(vUsed / 1024).toFixed(1)} / ${(vTot / 1024).toFixed(1)} GB (${vPct}%)` : '—', vPct),
+          bar('Disk', diskTot > 0 ? `${diskUsed} / ${diskTot} GB (${diskPct}%)` : '—', diskPct),
+        ].join('');
+        hwEl.classList.remove('hidden');
+      } else {
+        hwEl.classList.add('hidden');
+        hwEl.innerHTML = '';
+      }
+    }
+    // Enrich active instances table with live CPU, RAM, GPU util, temp & WS badge
     const instWrap = $('vast-instances-wrap');
     const isAdmin = state.user?.role === 'admin';
     if (instWrap && insts.length) {
       instWrap.innerHTML = `
         <div class="table-wrap"><table class="data-table">
-          <thead><tr><th>ID / Label</th><th>GPU / VRAM</th><th>Util / Temp</th><th>Status</th><th>Worker</th><th style="text-align:right;">Rate</th><th>Actions</th></tr></thead>
+          <thead><tr><th>ID / Label</th><th>GPU / VRAM</th><th>CPU / RAM</th><th>Status</th><th>Worker</th><th style="text-align:right;">Rate</th><th>Actions</th></tr></thead>
           <tbody>${insts.map(x => `
             <tr>
               <td><strong class="mono">${esc(x.label)}</strong><div class="muted small">#${x.id}${x.geolocation ? ` · ${esc(x.geolocation)}` : ''}</div></td>
-              <td class="small"><strong>${esc(x.gpu_name)}</strong><div class="muted">${x.vram_gb} GB VRAM · ${x.disk_usage_gb || 0}/${x.disk_space_gb} GB Disk</div></td>
-              <td class="tabular small">${x.gpu_util !== null ? `${x.gpu_util}%` : '—'}${x.gpu_temp !== null ? ` · ${x.gpu_temp}°C` : ''}<div class="muted">${x.cpu_util !== null ? `CPU ${x.cpu_util}%` : ''}</div></td>
+              <td class="small"><strong>${esc(x.gpu_name)}</strong> (${x.gpu_util !== null ? `${x.gpu_util}%` : '—'}${x.gpu_temp !== null ? ` · ${x.gpu_temp}°C` : ''})<div class="muted">${x.vram_total_mb ? `${(x.vram_used_mb / 1024).toFixed(1)}/${(x.vram_total_mb / 1024).toFixed(1)}` : `${x.vram_gb}`} GB VRAM · ${x.disk_usage_gb || 0}/${x.disk_space_gb} GB Disk</div></td>
+              <td class="tabular small">CPU ${x.live_cpu_pct !== null && x.live_cpu_pct !== undefined ? `${x.live_cpu_pct}%` : '—'}${x.live_cpu_cores ? ` (${x.live_cpu_cores}c)` : ''}<div class="muted">RAM ${x.live_ram_used_gb !== null && x.live_ram_used_gb !== undefined ? `${x.live_ram_used_gb}/${x.live_ram_total_gb} GB (${x.live_ram_pct}%)` : (x.ram_gb ? `${x.ram_gb} GB` : '—')}</div></td>
               <td><span class="badge ${x.status === 'running' ? 'badge-success' : 'badge-muted'}">${esc(x.status)}</span>${x.status_msg ? `<div class="muted small" style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(x.status_msg)}">${esc(x.status_msg)}</div>` : ''}</td>
               <td><span class="badge ${x.worker_online ? 'badge-success' : 'badge-muted'}">${x.worker_online ? 'WS Online' : 'Offline'}</span></td>
               <td class="mono tabular" style="text-align:right;"><strong>฿${Number(x.dph_thb || 0).toFixed(2)}</strong>/ชม.<div class="muted small">$${Number(x.dph_total).toFixed(3)}/hr</div></td>
