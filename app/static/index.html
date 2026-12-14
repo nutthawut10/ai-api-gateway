@@ -766,8 +766,42 @@
           <div class="section-label">Active Instances</div>
           <div id="vast-instances-wrap" class="bento-card vast-section-card"></div>
 
-          <div class="section-label">Live Market Offers · Verified On-Demand</div>
+          <div class="section-label vast-section-head">
+            <span>Live Market Offers · Verified On-Demand</span>
+            <div class="row-gap admin-only hidden">
+              <button class="btn btn-ghost btn-xs" onclick="launchCheapestVast('best_value')">Best Value (≥98%)</button>
+              <button class="btn btn-primary btn-xs" onclick="launchCheapestVast('cheapest')">เลือกถูกที่สุด &amp; Launch</button>
+            </div>
+          </div>
           <div id="vast-offers-wrap" class="bento-card vast-section-card"></div>
+
+          <div class="section-label">Drama App Integration API</div>
+          <div class="bento-card vast-studio-card">
+            <div class="vast-card-head" style="margin-bottom:10px;">
+              <div>
+                <h3>เชื่อมต่อ Drama App เข้ากับ Vast.ai A100 SXM4</h3>
+                <p class="muted small">ใช้ API Key (<code>sk-gw-...</code>) จากเมนู <strong>API Keys &amp; Quota</strong> เรียกสร้างวีดีโอ 4K แบบ async ได้จากทุกแอป</p>
+              </div>
+              <button class="btn btn-ghost btn-xs" onclick="navigate('keys')">ไปหน้า API Keys</button>
+            </div>
+            <div class="guide-code-label">1. เช็กสถานะเครื่อง &amp; ราคาถูกสุด</div>
+            <pre class="guide-code"><code>curl https://ai.nutthawut.dev/v1/vast/status -H "Authorization: Bearer sk-gw-YOUR_KEY"</code></pre>
+            <div class="guide-code-label">2. สั่งรัน Full Pipeline (Async — คืน job_id ทันที)</div>
+            <pre class="guide-code"><code>curl -X POST "https://ai.nutthawut.dev/v1/drama/pipeline?async=true" \
+  -H "Authorization: Bearer sk-gw-YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "ฉากนางเอกยืนริมหน้าต่างคืนฝนตก กล้องค่อยๆ ซูมเข้า",
+    "aspect_ratio": "9:16",
+    "num_frames": 49,
+    "stage_keyframe": true,
+    "stage_video": true,
+    "stage_lipsync": false,
+    "stage_upscale_4k": true
+  }'</code></pre>
+            <div class="guide-code-label">3. Poll ผลลัพธ์จน status = "done" (ได้ video_url_full เป็น MP4 4K)</div>
+            <pre class="guide-code"><code>curl https://ai.nutthawut.dev/v1/drama/jobs/JOB_ID -H "Authorization: Bearer sk-gw-YOUR_KEY"</code></pre>
+          </div>
 
           <div class="section-label">Recent Pipeline Outputs</div>
           <div id="drama-jobs-wrap" class="bento-card vast-section-card"></div>
@@ -920,6 +954,6 @@ print(res.choices[0].message.content)</code></pre>
     </div>
   </div>
 
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/app.js?v=22"></script>
 </body>
 </html>

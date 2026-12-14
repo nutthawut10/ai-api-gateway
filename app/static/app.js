@@ -3039,3 +3039,33 @@ async function submitDramaPipeline(e) {
     if (btn) { btn.disabled = false; btn.textContent = 'รัน Full Pipeline'; }
   }
 }
+
+async function launchCheapestVast(mode = 'cheapest') {
+  try {
+    const preview = await api('/api/vast/instances/launch-cheapest', {
+      method: 'POST',
+      body: JSON.stringify({ mode, dry_run: true, min_reliability: mode === 'best_value' ? 98.0 : 92.0 }),
+    });
+    const o = preview.offer;
+    if (!o) { toast('ไม่พบเครื่องที่ตรงเงื่อนไข', 'warning'); return; }
+    const label = mode === 'best_value' ? 'Best Value (Reliability ≥ 98%)' : 'ถูกที่สุด';
+    const disk = Number($('vast-disk')?.value || 80);
+    const ok = confirm(
+      `ระบบเลือกเครื่อง${label}:\n\n` +
+      `• GPU: ${o.gpu_name} (${o.vram_gb} GB VRAM / ${o.ram_gb} GB RAM)\n` +
+      `• Offer: #${o.id} · ${o.geolocation}\n` +
+      `• Reliability: ${o.reliability}% · Down: ${o.inet_down_mbps} Mbps\n` +
+      `• ราคา: $${Number(o.dph_total).toFixed(3)}/hr · Disk ${disk} GB\n\n` +
+      `ยืนยันเปิดเครื่องนี้?`
+    );
+    if (!ok) return;
+    const res = await api('/api/vast/instances/launch-cheapest', {
+      method: 'POST',
+      body: JSON.stringify({ mode, dry_run: false, min_reliability: mode === 'best_value' ? 98.0 : 92.0, disk_gb: disk }),
+    });
+    toast(`กำลังเปิด ${res.node_name} ($${Number(o.dph_total).toFixed(3)}/hr) — รอเชื่อมต่อ ~3–5 นาที`, 'success');
+    loadVastPage();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
