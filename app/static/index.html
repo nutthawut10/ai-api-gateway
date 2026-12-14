@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=17" />
+  <link rel="stylesheet" href="/static/styles.css?v=18" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -118,6 +118,10 @@
             <button class="nav-item" data-page="nodes" onclick="navigate('nodes')">
               <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span>
               <span>Compute &amp; Providers</span>
+            </button>
+            <button class="nav-item" data-page="vast" onclick="navigate('vast')">
+              <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></span>
+              <span>Vast.ai &amp; Drama 4K</span>
             </button>
             <button class="nav-item" data-page="keys" onclick="navigate('keys')">
               <span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.85 12.15 7.65-7.65"/><path d="m16 7 2 2"/></svg></span>
@@ -627,6 +631,115 @@
           </div>
         </section>
 
+        <!-- PAGE 7: VAST.AI A100 SXM4 & DRAMA 4K FULL PIPELINE -->
+        <section id="page-vast" class="page hidden">
+          <div class="page-head">
+            <div>
+              <h2>Vast.ai GPU Cloud &amp; Drama 4K Pipeline</h2>
+              <p class="muted small">จัดการเครื่องเช่า A100 SXM4 บน Vast.ai และรัน Full Pipeline ในเครื่องเดียว (Keyframe → Video → Lip-Sync → Upscale 4K)</p>
+            </div>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-pill btn-sm" onclick="loadVastPage()">รีเฟรช</button>
+              <a href="https://cloud.vast.ai/" target="_blank" rel="noopener" class="btn btn-ghost btn-pill btn-sm">เปิด Vast.ai ↗</a>
+            </div>
+          </div>
+
+          <div id="vast-summary-strip" class="fleet-stat-strip"></div>
+
+          <div class="section-label">Single-Machine Drama 4K Pipeline (A100 SXM4)</div>
+          <div class="bento-card drama-pipeline-card">
+            <div class="drama-stages-bar">
+              <div class="drama-stage"><span class="ds-num">1</span><div><strong>Keyframe</strong><small>SDXL Turbo / Image</small></div></div>
+              <span class="ds-arrow">→</span>
+              <div class="drama-stage"><span class="ds-num">2</span><div><strong>Video Gen</strong><small>Wan2.1 (T2V / I2V)</small></div></div>
+              <span class="ds-arrow">→</span>
+              <div class="drama-stage"><span class="ds-num">3</span><div><strong>Lip-Sync</strong><small>Audio Sync / Wav2Lip</small></div></div>
+              <span class="ds-arrow">→</span>
+              <div class="drama-stage"><span class="ds-num">4</span><div><strong>Upscale 4K</strong><small>2160×3840 / 3840×2160</small></div></div>
+            </div>
+            <form onsubmit="submitDramaPipeline(event)" class="drama-form">
+              <div class="field">
+                <label>คำอธิบายฉาก / บทละคร (ไทยหรืออังกฤษ — AI ช่วยปรับเป็น Cinematic Prompt ให้อัตโนมัติ)</label>
+                <textarea id="drama-prompt" rows="2" required placeholder="เช่น ฉากนางเอกยืนริมหน้าต่างในคืนฝนตก แสงนีออนสะท้อนน้ำตา กล้องค่อยๆ ซูมเข้าแบบภาพยนตร์"></textarea>
+              </div>
+              <div class="drama-options-row">
+                <div class="field">
+                  <label>สัดส่วน</label>
+                  <select id="drama-aspect">
+                    <option value="9:16" selected>9:16 (Vertical Drama / Reels)</option>
+                    <option value="16:9">16:9 (Cinema / YouTube)</option>
+                    <option value="1:1">1:1 (Square)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Frames</label>
+                  <select id="drama-frames">
+                    <option value="33">33 (~2 วินาที)</option>
+                    <option value="49" selected>49 (~3 วินาที)</option>
+                    <option value="65">65 (~4 วินาที)</option>
+                    <option value="81">81 (~5 วินาที)</option>
+                  </select>
+                </div>
+                <div class="field drama-toggles">
+                  <label><input type="checkbox" id="drama-st-kf" checked /> Keyframe</label>
+                  <label><input type="checkbox" id="drama-st-vid" checked /> Video</label>
+                  <label><input type="checkbox" id="drama-st-lip" /> Lip-Sync</label>
+                  <label><input type="checkbox" id="drama-st-4k" checked /> Upscale 4K</label>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm" id="drama-run-btn">รัน Full Pipeline</button>
+              </div>
+              <div id="drama-audio-row" class="field hidden" style="margin-top:8px;">
+                <label>ไฟล์เสียงบทพูดสำหรับ Lip-Sync (.wav / .mp3)</label>
+                <input type="file" id="drama-audio-file" accept="audio/*" />
+              </div>
+            </form>
+          </div>
+
+          <div class="section-label">Vast.ai Account &amp; Configuration</div>
+          <div class="bento-card vast-config-card">
+            <div class="vast-cfg-grid">
+              <div class="field">
+                <label>Vast.ai API Key</label>
+                <input type="password" id="vast-key" class="mono" placeholder="เว้นว่างหากไม่เปลี่ยน" />
+              </div>
+              <div class="field">
+                <label>Default GPU</label>
+                <select id="vast-gpu">
+                  <option value="A100 SXM4">A100 SXM4</option>
+                  <option value="A100 PCIE">A100 PCIE</option>
+                  <option value="H100 SXM">H100 SXM</option>
+                  <option value="L40S">L40S</option>
+                  <option value="RTX 4090">RTX 4090</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Min VRAM (GB)</label>
+                <input type="number" id="vast-min-vram" min="16" max="320" value="40" />
+              </div>
+              <div class="field">
+                <label>Max Price ($/hr)</label>
+                <input type="number" id="vast-max-price" step="0.05" min="0.1" max="15" value="1.5" />
+              </div>
+              <div class="field">
+                <label>Disk (GB)</label>
+                <input type="number" id="vast-disk" min="30" max="500" value="80" />
+              </div>
+              <div class="field" style="justify-content:flex-end;">
+                <button class="btn btn-primary btn-sm admin-only hidden" onclick="saveVastConfig()">บันทึก &amp; ค้นหาใหม่</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-label">Active Instances</div>
+          <div id="vast-instances-wrap" class="bento-card"></div>
+
+          <div class="section-label">Live Market Offers (Verified On-Demand)</div>
+          <div id="vast-offers-wrap" class="bento-card"></div>
+
+          <div class="section-label">Recent Drama Pipeline Jobs</div>
+          <div id="drama-jobs-wrap" class="bento-card"></div>
+        </section>
+
         <!-- PAGE 6: GUIDE & DOCUMENTATION -->
         <section id="page-guide" class="page hidden">
           <div class="page-head">
@@ -774,6 +887,6 @@ print(res.choices[0].message.content)</code></pre>
     </div>
   </div>
 
-  <script src="/static/app.js?v=19"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>

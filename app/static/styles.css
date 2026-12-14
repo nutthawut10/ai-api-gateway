@@ -1716,3 +1716,172 @@ input:focus, select:focus, textarea:focus {
 }
 .vid-gallery-player { display: block; width: 100%; max-height: 220px; background: #000; }
 .vid-gallery-meta { padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+
+/* =====================================================================
+   v5 Editorial Control-Plane Design System + Vast.ai & Drama 4K Pipeline
+   Crisp neutral SaaS aesthetic (Linear / Vercel / Stripe style)
+   ===================================================================== */
+:root {
+  --bg: #f8f9fa;
+  --bg-card: #ffffff;
+  --bg-subtle: #f1f3f5;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-1: #09090b;
+  --text-2: #52525b;
+  --text-3: #71717a;
+  --shadow-xs: 0 1px 2px rgba(9, 9, 11, 0.04);
+}
+[data-theme="dark"] {
+  --bg: #09090b;
+  --bg-card: #111114;
+  --bg-subtle: #18181b;
+  --border: #27272a;
+  --border-strong: #3f3f46;
+  --text-1: #fafafa;
+  --text-2: #a1a1aa;
+  --text-3: #71717a;
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+body {
+  background: var(--bg) !important;
+  background-image: none !important;
+  color: var(--text-1);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+.glass {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--bg-card) !important;
+}
+.bento-card {
+  border: 1px solid var(--border) !important;
+  border-radius: 10px !important;
+  box-shadow: var(--shadow-xs) !important;
+}
+.sidebar {
+  border-right: 1px solid var(--border) !important;
+  background: var(--bg-card) !important;
+}
+.topbar {
+  border-bottom: 1px solid var(--border) !important;
+  background: var(--bg-card) !important;
+}
+.btn {
+  border-radius: 8px !important;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  box-shadow: none !important;
+}
+.btn-primary {
+  background: var(--text-1) !important;
+  color: var(--bg-card) !important;
+  border: 1px solid var(--text-1) !important;
+}
+.btn-primary:hover { opacity: 0.9; transform: none !important; }
+.btn-ghost {
+  background: transparent !important;
+  border: 1px solid var(--border) !important;
+  color: var(--text-1) !important;
+}
+.btn-ghost:hover { background: var(--bg-subtle) !important; border-color: var(--border-strong) !important; }
+.badge {
+  border-radius: 6px !important;
+  font-weight: 500;
+  font-size: 11.5px;
+  letter-spacing: 0.01em;
+}
+.section-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  margin: 18px 0 8px;
+}
+.page-head h2 {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+input, select, textarea {
+  border-radius: 8px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg-card) !important;
+  color: var(--text-1) !important;
+}
+input:focus, select:focus, textarea:focus {
+  border-color: var(--text-2) !important;
+  outline: none !important;
+  box-shadow: 0 0 0 3px rgba(9, 9, 11, 0.06) !important;
+}
+[data-theme="dark"] input:focus, [data-theme="dark"] select:focus, [data-theme="dark"] textarea:focus {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.08) !important;
+}
+.data-table th {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+.data-table td { border-bottom: 1px solid var(--border); }
+.data-table tbody tr:last-child td { border-bottom: none; }
+
+/* Vast.ai & Drama 4K Pipeline Layout */
+.drama-pipeline-card, .vast-config-card { padding: 18px 20px; }
+.drama-stages-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 12px 14px; margin-bottom: 16px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-subtle);
+}
+.drama-stage {
+  display: flex; align-items: center; gap: 9px;
+  flex: 1; min-width: 145px;
+}
+.drama-stage strong { display: block; font-size: 13px; color: var(--text-1); }
+.drama-stage small { display: block; font-size: 11.5px; color: var(--text-3); }
+.ds-num {
+  width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;
+  display: grid; place-items: center; font-size: 12px; font-weight: 600;
+  background: var(--text-1); color: var(--bg-card);
+}
+.ds-arrow { color: var(--text-3); font-size: 14px; }
+.drama-form .field { margin-bottom: 10px; }
+.drama-options-row {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px;
+}
+.drama-options-row .field { margin-bottom: 0; min-width: 140px; }
+.drama-toggles {
+  display: flex; flex-direction: row !important; align-items: center;
+  flex-wrap: wrap; gap: 12px; padding-bottom: 6px; font-size: 12.5px;
+}
+.drama-toggles label { display: flex; align-items: center; gap: 5px; margin: 0; cursor: pointer; font-weight: 500; }
+.vast-cfg-grid {
+  display: grid; grid-template-columns: 2fr 1.2fr 0.8fr 0.8fr 0.7fr auto; gap: 10px; align-items: end;
+}
+.drama-jobs-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; padding: 14px;
+}
+.drama-job-card {
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
+  background: var(--bg-card); display: flex; flex-direction: column;
+}
+.drama-job-video { display: block; width: 100%; max-height: 240px; object-fit: cover; background: #000; }
+.drama-job-placeholder {
+  height: 140px; display: grid; place-items: center; background: var(--bg-subtle);
+}
+.drama-job-body { padding: 10px 12px; }
+
+@media (max-width: 960px) {
+  .vast-cfg-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .vast-cfg-grid { grid-template-columns: 1fr; }
+  .ds-arrow { display: none; }
+}

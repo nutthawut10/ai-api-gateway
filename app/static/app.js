@@ -33,6 +33,7 @@ const PAGE_TITLES = {
   dashboard: 'Monitor Dashboard',
   chat: 'AI Chatbot',
   nodes: 'Compute & Providers',
+  vast: 'Vast.ai & Drama 4K',
   keys: 'API Keys & Quota',
   settings: 'Settings & Admin',
   guide: 'คู่มือการใช้งาน',
@@ -262,7 +263,7 @@ async function submitChangePassword(e) {
 }
 
 // ==================== Boot & Navigation ====================
-const VALID_PAGES = ['dashboard', 'chat', 'nodes', 'keys', 'settings', 'guide'];
+const VALID_PAGES = ['dashboard', 'chat', 'nodes', 'vast', 'keys', 'settings', 'guide'];
 
 function resolveInitialPage() {
   const fromHash = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0].trim().toLowerCase();
@@ -315,6 +316,7 @@ function navigate(page, opts = {}) {
     stopAutoRefresh();
     if (safePage === 'chat') { initChatThreads(); loadPlaygroundModels(false); }
     if (safePage === 'nodes') loadNodesPage();
+    if (safePage === 'vast') loadVastPage();
     if (safePage === 'keys') { loadKeysPage(); renderCodeSnippet(); }
     if (safePage === 'settings') loadSettingsPage();
   }
@@ -2786,3 +2788,215 @@ document.addEventListener('keydown', e => {
     showAuth();
   }
 })();
+
+// ==================== Vast.ai A100 SXM4 & Drama 4K Pipeline ====================
+async function loadVastPage() {
+  try {
+    const [res, jobsRes] = await Promise.all([
+      api('/api/vast/status'),
+      api('/api/drama/jobs').catch(() => ({ jobs: [] })),
+    ]);
+    const cfg = res.config || {};
+    const acc = res.account || null;
+    const insts = res.instances || [];
+    const offers = res.offers || [];
+    const isAdmin = state.user?.role === 'admin';
+
+    if ($('vast-key')) $('vast-key').placeholder = cfg.key_masked || 'วาง Vast.ai API Key';
+    if ($('vast-gpu') && cfg.default_gpu) $('vast-gpu').value = cfg.default_gpu;
+    if ($('vast-min-vram')) $('vast-min-vram').value = cfg.min_vram_gb || 40;
+    if ($('vast-max-price')) $('vast-max-price').value = cfg.max_price || 1.5;
+    if ($('vast-disk')) $('vast-disk').value = cfg.disk_gb || 80;
+
+    // Bind lipsync audio toggle once
+    const lipCb = $('drama-st-lip');
+    if (lipCb && !lipCb.dataset.bound) {
+      lipCb.dataset.bound = '1';
+      lipCb.addEventListener('change', () => {
+        $('drama-audio-row')?.classList.toggle('hidden', !lipCb.checked);
+      });
+    }
+
+    const cheapest = offers.length ? `$${Number(offers[0].dph_total).toFixed(3)}/hr` : '—';
+    const summaryEl = $('vast-summary-strip');
+    if (summaryEl) {
+      summaryEl.innerHTML = `
+        <div class="stat-cell"><div class="stat-label">Vast.ai Credit</div><div class="stat-val tabular">${acc ? '$' + Number(acc.credit || 0).toFixed(2) : '—'}</div><div class="stat-sub">${esc(acc?.email || (res.configured ? 'Connected' : 'Not configured'))}</div></div>
+        <div class="stat-cell"><div class="stat-label">Active Instances</div><div class="stat-val tabular">${insts.length}</div><div class="stat-sub">${insts.filter(x => x.status === 'running').length} running</div></div>
+        <div class="stat-cell"><div class="stat-label">Target GPU</div><div class="stat-val">${esc(cfg.default_gpu || 'A100 SXM4')}</div><div class="stat-sub">≥ ${cfg.min_vram_gb || 40} GB VRAM</div></div>
+        <div class="stat-cell"><div class="stat-label">Cheapest Offer</div><div class="stat-val tabular">${cheapest}</div><div class="stat-sub">On-demand verified</div></div>
+      `;
+    }
+
+    const instWrap = $('vast-instances-wrap');
+    if (instWrap) {
+      if (res.error) {
+        instWrap.innerHTML = `<div class="muted small" style="padding:14px;color:var(--danger);">Vast.ai API error: ${esc(res.error)}</div>`;
+      } else if (!insts.length) {
+        instWrap.innerHTML = `<div class="muted small" style="padding:16px;">ยังไม่มีเครื่องที่เช่าเปิดอยู่บน Vast.ai — เลือกเครื่อง <strong>A100 SXM4</strong> จากตารางด้านล่างเพื่อเริ่มใช้งาน</div>`;
+      } else {
+        instWrap.innerHTML = `
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>ID / Label</th><th>GPU</th><th>VRAM</th><th>Status</th><th>Price</th><th>Location</th><th>Actions</th></tr></thead>
+            <tbody>${insts.map(x => `
+              <tr>
+                <td><strong class="mono">${esc(x.label)}</strong><div class="muted small">#${x.id}</div></td>
+                <td>${esc(x.gpu_name)} ×${x.num_gpus}</td>
+                <td class="tabular">${x.vram_gb} GB</td>
+                <td><span class="badge ${x.status === 'running' ? 'badge-success' : 'badge-muted'}">${esc(x.status)}</span></td>
+                <td class="mono tabular">$${Number(x.dph_total).toFixed(3)}/hr</td>
+                <td class="small">${esc(x.geolocation || '-')}</td>
+                <td>${isAdmin ? `
+                  <div class="row-gap">
+                    ${x.status === 'running'
+                      ? `<button class="btn btn-ghost btn-xs" onclick="vastAction(${x.id}, 'stop')">Stop</button>`
+                      : `<button class="btn btn-primary btn-xs" onclick="vastAction(${x.id}, 'start')">Start</button>`}
+                    <button class="btn btn-danger-ghost btn-xs" onclick="vastAction(${x.id}, 'destroy')">Destroy</button>
+                  </div>` : '—'}
+                </td>
+              </tr>`).join('')}
+            </tbody>
+          </table></div>`;
+      }
+    }
+
+    const offWrap = $('vast-offers-wrap');
+    if (offWrap) {
+      if (!offers.length) {
+        offWrap.innerHTML = `<div class="muted small" style="padding:16px;">ไม่พบเครื่องที่ตรงเงื่อนไข ลองเพิ่ม Max Price ($/hr) หรือลด Min VRAM แล้วกดบันทึก</div>`;
+      } else {
+        offWrap.innerHTML = `
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th>Offer</th><th>GPU</th><th>VRAM / RAM</th><th>Reliability</th><th>Network</th><th>Location</th><th>Price</th><th></th></tr></thead>
+            <tbody>${offers.map(o => `
+              <tr>
+                <td class="mono small">#${o.id}</td>
+                <td><strong>${esc(o.gpu_name)}</strong></td>
+                <td class="tabular small">${o.vram_gb} GB / ${o.ram_gb} GB</td>
+                <td class="tabular small">${o.reliability}%</td>
+                <td class="tabular small">${o.inet_down_mbps} Mbps</td>
+                <td class="small">${esc(o.geolocation)}</td>
+                <td class="mono tabular"><strong>$${Number(o.dph_total).toFixed(3)}/hr</strong></td>
+                <td>${isAdmin ? `<button class="btn btn-primary btn-xs" onclick="launchVastOffer(${o.id}, '${esc(o.gpu_name)}', ${Number(o.dph_total).toFixed(3)})">Launch</button>` : ''}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table></div>`;
+      }
+    }
+
+    renderDramaJobs(jobsRes.jobs || []);
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+function renderDramaJobs(jobs) {
+  const wrap = $('drama-jobs-wrap');
+  if (!wrap) return;
+  if (!jobs.length) {
+    wrap.innerHTML = `<div class="muted small" style="padding:16px;">ยังไม่มีประวัติการรัน Drama Pipeline</div>`;
+    return;
+  }
+  wrap.innerHTML = `
+    <div class="drama-jobs-grid">
+      ${jobs.map(j => `
+        <div class="drama-job-card">
+          ${j.video_url
+            ? `<video controls playsinline preload="metadata" loop muted class="drama-job-video"><source src="${esc(j.video_url)}" type="video/mp4" /></video>`
+            : j.keyframe_url
+              ? `<img src="${esc(j.keyframe_url)}" alt="Keyframe" class="drama-job-video" />`
+              : `<div class="drama-job-placeholder muted small">${esc(j.status)}</div>`}
+          <div class="drama-job-body">
+            <div class="row-gap" style="justify-content:space-between;">
+              <span class="badge ${j.status === 'done' ? 'badge-success' : j.status === 'failed' ? 'badge-danger' : 'badge-muted'}">${esc(j.status)}</span>
+              <span class="muted small mono">${esc(j.aspect_ratio || '')} ${esc(j.resolution || '')}</span>
+            </div>
+            <div class="small" style="font-weight:600;margin-top:4px;">${esc((j.prompt || '').slice(0, 90))}</div>
+            <div class="muted small">${esc(j.node_name || '')} · ${esc(j.created_at || '')}${j.latency_s ? ` · ${j.latency_s}s` : ''}</div>
+            ${j.error ? `<div class="small" style="color:var(--danger);margin-top:4px;">${esc(j.error)}</div>` : ''}
+            ${j.video_url ? `<div class="row-gap" style="margin-top:6px;"><a href="${esc(j.video_url)}" download="${esc(j.id)}.mp4" class="btn btn-primary btn-xs">Download MP4</a><a href="${esc(j.video_url)}" target="_blank" rel="noopener" class="btn btn-ghost btn-xs">Open</a></div>` : ''}
+          </div>
+        </div>
+      `).join('')}
+    </div>`;
+}
+
+async function saveVastConfig() {
+  const payload = {
+    vast_default_gpu: $('vast-gpu')?.value || 'A100 SXM4',
+    vast_min_vram_gb: Number($('vast-min-vram')?.value || 40),
+    vast_max_price: Number($('vast-max-price')?.value || 1.5),
+    vast_disk_gb: Number($('vast-disk')?.value || 80),
+  };
+  const key = ($('vast-key')?.value || '').trim();
+  if (key) payload.vast_api_key = key;
+  try {
+    await api('/api/vast/config', { method: 'POST', body: JSON.stringify(payload) });
+    if ($('vast-key')) $('vast-key').value = '';
+    toast('บันทึกการตั้งค่า Vast.ai แล้ว', 'success');
+    loadVastPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function launchVastOffer(offerId, gpuName, price) {
+  const disk = Number($('vast-disk')?.value || 80);
+  if (!confirm(`ยืนยันเช่าเครื่อง ${gpuName} (Offer #${offerId}) ราคาประมาณ $${price}/hr, Disk ${disk}GB ?\n(Vast.ai จะหักเครดิตตามเวลาจริงที่เปิดเครื่อง)`)) return;
+  try {
+    const res = await api('/api/vast/instances/launch', {
+      method: 'POST',
+      body: JSON.stringify({ offer_id: offerId, label: `vast-${gpuName.toLowerCase().replace(/\s+/g, '-')}-drama`, disk_gb: disk }),
+    });
+    toast(`กำลังเปิดเครื่อง ${res.node_name} — รอ worker ติดตั้งและเชื่อมต่อ ~3–5 นาที`, 'success');
+    loadVastPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function vastAction(instanceId, action) {
+  const label = action === 'destroy' ? 'ลบเครื่องถาวร (Destroy)' : action === 'stop' ? 'หยุดเครื่อง (Stop)' : 'เปิดเครื่อง (Start)';
+  if (action === 'destroy' && !confirm(`ยืนยัน ${label} Instance #${instanceId} ? ข้อมูลบนเครื่องจะหายถาวร`)) return;
+  try {
+    await api(`/api/vast/instances/${instanceId}/action`, { method: 'POST', body: JSON.stringify({ action }) });
+    toast(`สั่ง ${label} เรียบร้อย`, 'success');
+    loadVastPage();
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+async function submitDramaPipeline(e) {
+  e.preventDefault();
+  const prompt = ($('drama-prompt')?.value || '').trim();
+  if (!prompt) return;
+  const btn = $('drama-run-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'กำลังรัน Pipeline...'; }
+  let audio_base64 = '';
+  const f = $('drama-audio-file')?.files?.[0];
+  if ($('drama-st-lip')?.checked && f) {
+    audio_base64 = await new Promise((resolve) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result || ''));
+      r.onerror = () => resolve('');
+      r.readAsDataURL(f);
+    });
+  }
+  try {
+    const res = await api('/api/drama/pipeline', {
+      method: 'POST',
+      body: JSON.stringify({
+        prompt,
+        aspect_ratio: $('drama-aspect')?.value || '9:16',
+        num_frames: Number($('drama-frames')?.value || 49),
+        enhance_prompt: true,
+        stage_keyframe: Boolean($('drama-st-kf')?.checked),
+        stage_video: Boolean($('drama-st-vid')?.checked),
+        stage_lipsync: Boolean($('drama-st-lip')?.checked),
+        stage_upscale_4k: Boolean($('drama-st-4k')?.checked),
+        audio_base64,
+      }),
+    });
+    toast(`Drama Pipeline สำเร็จ (${res.job?.resolution || '4K'})!`, 'success');
+    loadVastPage();
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'รัน Full Pipeline'; }
+  }
+}

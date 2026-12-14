@@ -4207,12 +4207,13 @@ def list_generated_videos(user: dict[str, Any] = Depends(get_current_user)):
 @app.api_route("/api/media/videos/{filename}", methods=["GET", "HEAD"])
 def serve_generated_video(filename: str):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "", filename)
-    if not safe.endswith(".mp4"):
+    if not safe.endswith((".mp4", ".png")):
         raise HTTPException(status_code=404, detail="Not found")
     fpath = (VIDEO_DIR / safe).resolve()
     if not fpath.exists() or fpath.parent != VIDEO_DIR.resolve():
         raise HTTPException(status_code=404, detail="Video not found")
-    return FileResponse(str(fpath), media_type="video/mp4", headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=86400"})
+    mt = "image/png" if safe.endswith(".png") else "video/mp4"
+    return FileResponse(str(fpath), media_type=mt, headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=86400"})
 
 
 @app.delete("/api/media/videos/{filename}")
@@ -4340,6 +4341,306 @@ async def generate_chat_video(payload: ChatVideoIn, request: Request, user: dict
         "height": (res or {}).get("height"),
         "latency_ms": lat,
     }
+
+
+# ==================== Vast.ai GPU Cloud & Drama 4K Pipeline ====================
+from . import vast_client as _vast
+
+DRAMA_JOBS_KEY = "drama_pipeline_jobs_json"
+
+
+def _get_vast_config() -> dict[str, Any]:
+    s = get_all_settings()
+    key = (s.get("vast_api_key") or "").strip()
+    return {
+        "api_key": key,
+        "key_masked": f"{key[:6]}...{key[-4:]}" if len(key) > 12 else ("***" if key else ""),
+        "default_gpu": (s.get("vast_default_gpu") or "A100 SXM4").strip() or "A100 SXM4",
+        "min_vram_gb": int(s.get("vast_min_vram_gb") or 40),
+        "max_price": float(s.get("vast_max_price") or 1.5),
+        "disk_gb": int(s.get("vast_disk_gb") or 80),
+        "auto_stop_minutes": int(s.get("vast_auto_stop_minutes") or 30),
+    }
+
+
+def _load_drama_jobs() -> list[dict[str, Any]]:
+    raw = get_setting(DRAMA_JOBS_KEY, "")
+    if not raw:
+        return []
+    try:
+        arr = json.loads(raw)
+        return arr if isinstance(arr, list) else []
+    except Exception:
+        return []
+
+
+def _save_drama_jobs(jobs: list[dict[str, Any]]) -> None:
+    set_setting(DRAMA_JOBS_KEY, json.dumps(jobs[:30], ensure_ascii=False))
+
+
+class VastConfigIn(BaseModel):
+    vast_api_key: Optional[str] = Field(default=None, max_length=200)
+    vast_default_gpu: Optional[str] = Field(default=None, max_length=80)
+    vast_min_vram_gb: Optional[int] = Field(default=None, ge=16, le=320)
+    vast_max_price: Optional[float] = Field(default=None, ge=0.05, le=20.0)
+    vast_disk_gb: Optional[int] = Field(default=None, ge=30, le=1000)
+    vast_auto_stop_minutes: Optional[int] = Field(default=None, ge=5, le=720)
+
+
+class VastLaunchIn(BaseModel):
+    offer_id: int
+    label: str = Field(default="vast-a100-drama", max_length=60)
+    disk_gb: int = Field(default=80, ge=30, le=500)
+
+
+class VastActionIn(BaseModel):
+    action: str = Field(..., pattern="^(start|stop|destroy)$")
+
+
+class DramaPipelineIn(BaseModel):
+    prompt: str = Field(..., min_length=2, max_length=2000)
+    aspect_ratio: str = Field(default="9:16", pattern="^(9:16|16:9|1:1)$")
+    num_frames: int = Field(default=49, ge=17, le=81)
+    num_steps: int = Field(default=28, ge=12, le=40)
+    enhance_prompt: bool = True
+    stage_keyframe: bool = True
+    stage_video: bool = True
+    stage_lipsync: bool = False
+    stage_upscale_4k: bool = True
+    audio_base64: str = Field(default="", max_length=15_000_000)
+
+
+@app.get("/api/vast/worker-script")
+def get_vast_worker_script():
+    script_path = Path(__file__).resolve().parent.parent / "data" / "vast_drama_worker.py"
+    if not script_path.exists():
+        raise HTTPException(status_code=404, detail="Worker script not found")
+    return Response(content=script_path.read_text(encoding="utf-8"), media_type="text/x-python; charset=utf-8")
+
+
+@app.get("/api/vast/status")
+async def get_vast_status(user: dict[str, Any] = Depends(get_current_user)):
+    cfg = _get_vast_config()
+    if not cfg["api_key"]:
+        return {
+            "ok": True, "configured": False, "config": {k: v for k, v in cfg.items() if k != "api_key"},
+            "account": None, "instances": [], "offers": [],
+        }
+    account = None
+    instances: list[dict[str, Any]] = []
+    offers: list[dict[str, Any]] = []
+    err = ""
+    try:
+        account, instances, offers = await asyncio.gather(
+            _vast.get_user_info(cfg["api_key"]),
+            _vast.list_instances(cfg["api_key"]),
+            _vast.search_offers(
+                cfg["api_key"], gpu_name=cfg["default_gpu"],
+                min_vram_gb=cfg["min_vram_gb"], max_price=cfg["max_price"], limit=6,
+            ),
+        )
+    except Exception as e:
+        err = str(e)
+    return {
+        "ok": True,
+        "configured": True,
+        "error": err,
+        "config": {k: v for k, v in cfg.items() if k != "api_key"},
+        "account": account,
+        "instances": instances,
+        "offers": offers,
+    }
+
+
+@app.get("/api/vast/offers")
+async def get_vast_offers(
+    gpu: str = "A100 SXM4",
+    min_vram: int = 40,
+    max_price: float = 2.0,
+    limit: int = 10,
+    _: dict[str, Any] = Depends(get_current_user),
+):
+    cfg = _get_vast_config()
+    if not cfg["api_key"]:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ตั้งค่า Vast.ai API Key")
+    try:
+        offers = await _vast.search_offers(
+            cfg["api_key"], gpu_name=gpu, min_vram_gb=min_vram, max_price=max_price, limit=limit
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"ค้นหาเครื่อง Vast.ai ไม่สำเร็จ: {e}")
+    return {"ok": True, "gpu": gpu, "offers": offers}
+
+
+@app.post("/api/vast/config")
+def save_vast_config(payload: VastConfigIn, _: dict[str, Any] = Depends(require_admin)):
+    if payload.vast_api_key is not None and payload.vast_api_key.strip():
+        set_setting("vast_api_key", payload.vast_api_key.strip())
+    if payload.vast_default_gpu is not None:
+        set_setting("vast_default_gpu", payload.vast_default_gpu.strip() or "A100 SXM4")
+    if payload.vast_min_vram_gb is not None:
+        set_setting("vast_min_vram_gb", str(payload.vast_min_vram_gb))
+    if payload.vast_max_price is not None:
+        set_setting("vast_max_price", str(payload.vast_max_price))
+    if payload.vast_disk_gb is not None:
+        set_setting("vast_disk_gb", str(payload.vast_disk_gb))
+    if payload.vast_auto_stop_minutes is not None:
+        set_setting("vast_auto_stop_minutes", str(payload.vast_auto_stop_minutes))
+    cfg = _get_vast_config()
+    return {"ok": True, "config": {k: v for k, v in cfg.items() if k != "api_key"}}
+
+
+@app.post("/api/vast/instances/launch")
+async def launch_vast_instance(payload: VastLaunchIn, _: dict[str, Any] = Depends(require_admin)):
+    cfg = _get_vast_config()
+    if not cfg["api_key"]:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ตั้งค่า Vast.ai API Key")
+    raw_secret = "ndsec_" + secrets.token_urlsafe(32)
+    shash = hash_token(raw_secret)
+    node_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", payload.label.strip()).strip("-") or f"vast-{payload.offer_id}"
+    with db_session() as conn:
+        existing = conn.execute("SELECT id FROM colab_nodes WHERE node_name=?", (node_name,)).fetchone()
+        if existing:
+            node_name = f"{node_name}-{int(time.time()) % 1000}"
+        cur = conn.execute(
+            """
+            INSERT INTO colab_nodes (
+                node_name, node_secret_hash, tunnel_url, gpu_name, vram_used_mb, vram_total_mb,
+                supported_models, status, priority, latency_ms, uptime_seconds, created_at,
+                node_type, runtime_tier, daily_token_limit
+            ) VALUES (?, ?, '', 'Vast.ai A100 SXM4 (Booting)', 0, 0,
+                      'drama-4k-pipeline,wan2.1-t2v-1.3b,sdxl-turbo,upscale-4k', 'OFFLINE', 15, 0, 0, ?,
+                      'vast', 'Vast.ai A100 SXM4', 5000000)
+            """,
+            (node_name, shash, now_str()),
+        )
+        nid = cur.lastrowid
+    onstart = (
+        "apt-get -qq update -y && apt-get -qq install -y ffmpeg curl >/dev/null 2>&1; "
+        "pip -q install --upgrade 'diffusers>=0.32.2' 'transformers>=4.49.0' accelerate sentencepiece ftfy 'imageio[ffmpeg]' websockets; "
+        "curl -fsSL https://ai.nutthawut.dev/api/vast/worker-script -o /root/vast_drama_worker.py; "
+        "nohup python3 /root/vast_drama_worker.py >/root/worker.log 2>&1 &"
+    )
+    try:
+        res = await _vast.create_instance(
+            api_key=cfg["api_key"],
+            offer_id=payload.offer_id,
+            label=node_name,
+            disk_gb=payload.disk_gb,
+            onstart_cmd=onstart,
+            env={
+                "NODE_SECRET": raw_secret,
+                "GATEWAY_WS_URL": "wss://ai.nutthawut.dev/internal/nodes/ws",
+                "NODE_TYPE": "vast",
+            },
+        )
+    except Exception as e:
+        with db_session() as conn:
+            conn.execute("DELETE FROM colab_nodes WHERE id=?", (nid,))
+        raise HTTPException(status_code=502, detail=f"เช่าเครื่อง Vast.ai ไม่สำเร็จ: {e}")
+    return {"ok": True, "node_id": nid, "node_name": node_name, "vast": res}
+
+
+@app.post("/api/vast/instances/{instance_id}/action")
+async def vast_instance_action(instance_id: int, payload: VastActionIn, _: dict[str, Any] = Depends(require_admin)):
+    cfg = _get_vast_config()
+    if not cfg["api_key"]:
+        raise HTTPException(status_code=400, detail="ยังไม่ได้ตั้งค่า Vast.ai API Key")
+    try:
+        res = await _vast.instance_action(cfg["api_key"], instance_id, payload.action)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"สั่งงานเครื่อง {instance_id} ไม่สำเร็จ: {e}")
+    return {"ok": True, "action": payload.action, "instance_id": instance_id, "vast": res}
+
+
+@app.get("/api/drama/jobs")
+def get_drama_jobs(_: dict[str, Any] = Depends(get_current_user)):
+    return {"ok": True, "jobs": _load_drama_jobs()}
+
+
+@app.post("/api/drama/pipeline")
+async def run_drama_pipeline(payload: DramaPipelineIn, request: Request, user: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()]
+    # Prefer online Vast.ai A100 node first, then online video Colab node
+    vast_online = [r for r in rows if str(r.get("node_type") or "") == "vast" and node_ws_registry.is_online(int(r["id"]))]
+    colab_vid_online = [
+        r for r in rows
+        if str(r.get("node_type") or "") != "local"
+        and ("video" in str(r.get("node_name") or "").lower() or "wan" in str(r.get("supported_models") or "").lower())
+        and node_ws_registry.is_online(int(r["id"]))
+    ]
+    target = (vast_online or colab_vid_online or [None])[0]
+    if not target:
+        raise HTTPException(
+            status_code=503,
+            detail="ยังไม่มีเครื่อง Vast.ai A100 SXM4 หรือ colab-video-ads ที่ออนไลน์อยู่ — เปิดเครื่องได้ที่เมนู Vast.ai & Drama 4K",
+        )
+    nid = int(target["id"])
+    raw_prompt = payload.prompt.strip()
+    final_prompt = await _enhance_video_ad_prompt(raw_prompt) if payload.enhance_prompt else raw_prompt
+    job_id = f"drama_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    job_rec = {
+        "id": job_id,
+        "node_name": target["node_name"],
+        "prompt": raw_prompt,
+        "enhanced_prompt": final_prompt,
+        "aspect_ratio": payload.aspect_ratio,
+        "status": "running",
+        "stages_done": [],
+        "timings_s": {},
+        "video_url": "",
+        "keyframe_url": "",
+        "created_at": now_str(),
+    }
+    jobs = _load_drama_jobs()
+    jobs.insert(0, job_rec)
+    _save_drama_jobs(jobs)
+
+    t0 = time.perf_counter()
+    action = "drama_full_pipeline" if str(target.get("node_type") or "") == "vast" else "generate_video"
+    try:
+        res = await node_ws_registry.call(
+            nid,
+            action,
+            {
+                "prompt": final_prompt,
+                "aspect_ratio": payload.aspect_ratio,
+                "num_frames": payload.num_frames,
+                "num_steps": payload.num_steps,
+                "audio_base64": payload.audio_base64,
+                "stages": {
+                    "keyframe": payload.stage_keyframe,
+                    "video": payload.stage_video,
+                    "lipsync": payload.stage_lipsync,
+                    "upscale_4k": payload.stage_upscale_4k,
+                },
+            },
+            timeout=480.0,
+        )
+    except Exception as exc:
+        job_rec["status"] = "failed"
+        job_rec["error"] = str(exc)[:300]
+        _save_drama_jobs(jobs)
+        raise HTTPException(status_code=502, detail=f"รัน Drama Pipeline ไม่สำเร็จ: {exc}")
+
+    vid_b64 = str((res or {}).get("video_base64") or "")
+    kf_b64 = str((res or {}).get("keyframe_base64") or "")
+    if vid_b64:
+        vname = f"{job_id}.mp4"
+        (VIDEO_DIR / vname).write_bytes(base64.b64decode(vid_b64))
+        job_rec["video_url"] = f"/api/media/videos/{vname}"
+    if kf_b64:
+        kname = f"{job_id}_kf.png"
+        (VIDEO_DIR / kname).write_bytes(base64.b64decode(kf_b64))
+        job_rec["keyframe_url"] = f"/api/media/videos/{kname}"
+    job_rec["status"] = "done"
+    job_rec["stages_done"] = (res or {}).get("stages_done") or ["video"]
+    job_rec["timings_s"] = (res or {}).get("timings_s") or {}
+    job_rec["latency_s"] = round(time.perf_counter() - t0, 1)
+    job_rec["resolution"] = f"{(res or {}).get('width') or ''}x{(res or {}).get('height') or ''}".strip("x")
+    _save_drama_jobs(jobs)
+    return {"ok": True, "job": job_rec}
 
 
 # ==================== Static SPA Frontend ====================
