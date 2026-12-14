@@ -2803,10 +2803,19 @@ function toggleDramaStage(btn) {
 
 async function loadVastPage() {
   try {
-    const [res, jobsRes] = await Promise.all([
+    const [res, jobsRes, backendRes] = await Promise.all([
       api('/api/vast/status'),
       api('/api/drama/jobs').catch(() => ({ jobs: [] })),
+      api('/api/compute/backend').catch(() => null),
     ]);
+    if (backendRes) {
+      const activeMode = backendRes.video_compute_backend || 'auto';
+      document.querySelectorAll('#vb-segmented .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.backend === activeMode));
+      $('vb-dot-vast')?.classList.toggle('is-ok', Boolean(backendRes.vast_online));
+      $('vb-dot-colab')?.classList.toggle('is-ok', Boolean(backendRes.colab_video_online));
+      if ($('vb-autostop')) $('vb-autostop').checked = Boolean(backendRes.vast_auto_stop_enabled);
+      if ($('vb-autostop-min')) $('vb-autostop-min').value = String(backendRes.vast_auto_stop_minutes || 30);
+    }
     const cfg = res.config || {};
     const acc = res.account || null;
     const insts = res.instances || [];
@@ -2829,6 +2838,9 @@ async function loadVastPage() {
     }
 
     const cheapest = offers.length ? `$${Number(offers[0].dph_total).toFixed(3)}` : '—';
+    const estHours = (acc && offers.length && Number(offers[0].dph_total) > 0)
+      ? `≈ ${(Number(acc.credit || 0) / Number(offers[0].dph_total)).toFixed(1)} hrs runtime`
+      : '';
     const runningCnt = insts.filter(x => x.status === 'running').length;
     const summaryEl = $('vast-summary-strip');
     if (summaryEl) {
@@ -2836,7 +2848,7 @@ async function loadVastPage() {
         <div class="vast-kpi-card">
           <div class="vk-label">Available Credit</div>
           <div class="vk-value tabular">${acc ? '$' + Number(acc.credit || 0).toFixed(2) : '—'}</div>
-          <div class="vk-sub"><span class="vk-dot ${acc ? 'is-ok' : ''}"></span>${esc(acc?.email || (res.configured ? 'Connected' : 'Not configured'))}</div>
+          <div class="vk-sub"><span class="vk-dot ${acc ? 'is-ok' : ''}"></span>${esc(estHours || acc?.email || (res.configured ? 'Connected' : 'Not configured'))}</div>
         </div>
         <div class="vast-kpi-card">
           <div class="vk-label">Active Instances</div>
@@ -3023,6 +3035,7 @@ async function submitDramaPipeline(e) {
         prompt,
         aspect_ratio: $('drama-aspect')?.value || '9:16',
         num_frames: Number($('drama-frames')?.value || 49),
+        target_backend: $('drama-backend')?.value === 'auto' ? null : $('drama-backend')?.value,
         enhance_prompt: true,
         stage_keyframe: Boolean($('drama-st-kf')?.checked),
         stage_video: Boolean($('drama-st-vid')?.checked),
@@ -3065,6 +3078,32 @@ async function launchCheapestVast(mode = 'cheapest') {
     });
     toast(`กำลังเปิด ${res.node_name} ($${Number(o.dph_total).toFixed(3)}/hr) — รอเชื่อมต่อ ~3–5 นาที`, 'success');
     loadVastPage();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function setComputeBackend(mode) {
+  try {
+    await api('/api/compute/backend', { method: 'POST', body: JSON.stringify({ video_compute_backend: mode }) });
+    document.querySelectorAll('#vb-segmented .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.backend === mode));
+    const label = { auto: 'Auto (Vast → Colab)', vast: 'Vast.ai A100 SXM4', colab: 'Google Colab' }[mode] || mode;
+    toast(`สลับ Compute Backend เป็น ${label} แล้ว`, 'success');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function saveComputeGuard() {
+  try {
+    await api('/api/compute/backend', {
+      method: 'POST',
+      body: JSON.stringify({
+        vast_auto_stop_enabled: Boolean($('vb-autostop')?.checked),
+        vast_auto_stop_minutes: Number($('vb-autostop-min')?.value || 30),
+      }),
+    });
+    toast('บันทึกการตั้งค่า Auto-Stop Vast.ai แล้ว', 'success');
   } catch (err) {
     toast(err.message, 'error');
   }

@@ -2136,7 +2136,7 @@ def _get_gemini_config() -> dict[str, Any]:
     }
 
 
-VALID_ROUTING_PROVIDERS = ("groq", "gemini", "colab", "local")
+VALID_ROUTING_PROVIDERS = ("groq", "gemini", "vast", "colab", "local")
 
 
 def _get_routing_order() -> list[str]:
@@ -2189,7 +2189,7 @@ def _cloud_provider_order(groq_cfg: dict[str, Any], gem_cfg: dict[str, Any], mod
         for p in order:
             if p in disabled:
                 continue
-            if p in ("colab", "local"):
+            if p in ("vast", "colab", "local"):
                 return []
             if p in available:
                 break
@@ -2209,7 +2209,8 @@ def get_routing_order_api(user: dict[str, Any] = Depends(get_current_user)):
     gem_cfg = _get_gemini_config()
     with db_session() as conn:
         rows = [dict(r) for r in conn.execute("SELECT id, node_name, node_type, status, gpu_name, supported_models FROM colab_nodes").fetchall()]
-    colab_online = any(str(r.get("node_type") or "colab") != "local" and r.get("status") == "ONLINE" for r in rows)
+    vast_online = any(str(r.get("node_type") or "") == "vast" and r.get("status") == "ONLINE" for r in rows)
+    colab_online = any(str(r.get("node_type") or "colab") == "colab" and r.get("status") == "ONLINE" for r in rows)
     local_online = any(str(r.get("node_type") or "colab") == "local" and r.get("status") == "ONLINE" for r in rows)
     meta = {
         "groq": {
@@ -2223,6 +2224,12 @@ def get_routing_order_api(user: dict[str, Any] = Depends(get_current_user)):
             "model": gem_cfg["llm_model"],
             "ready": bool(gem_cfg["enabled"] and gem_cfg["api_key"]),
             "status": "พร้อมใช้" if (gem_cfg["enabled"] and gem_cfg["api_key"]) else "ปิด/ไม่มี Key",
+        },
+        "vast": {
+            "id": "vast", "name": "Vast.ai GPU", "kind": "compute",
+            "model": "A100 SXM4",
+            "ready": vast_online,
+            "status": "ONLINE" if vast_online else "OFFLINE",
         },
         "colab": {
             "id": "colab", "name": "Colab GPU", "kind": "compute",
@@ -4174,6 +4181,7 @@ class ChatVideoIn(BaseModel):
     num_frames: int = Field(default=33, ge=17, le=81)
     num_steps: int = Field(default=24, ge=12, le=40)
     enhance_prompt: bool = True
+    target_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab)$")
     negative_prompt: str = Field(default="", max_length=500)
 
 
@@ -4268,24 +4276,12 @@ async def _enhance_video_ad_prompt(raw_prompt: str) -> str:
 
 @app.post("/api/chat/video")
 async def generate_chat_video(payload: ChatVideoIn, request: Request, user: dict[str, Any] = Depends(get_current_user)):
-    with db_session() as conn:
-        rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM colab_nodes WHERE COALESCE(node_type,'colab')!='local' ORDER BY priority ASC, id ASC"
-        ).fetchall()]
-    video_nodes = [
-        r for r in rows
-        if "video" in str(r.get("node_name") or "").lower()
-        or any(k in str(r.get("supported_models") or "").lower() for k in ("wan", "ltx", "video"))
-    ]
-    target_node = next((r for r in video_nodes if node_ws_registry.is_online(int(r["id"]))), None)
+    target_node = _find_online_drama_node(prefer_backend=payload.target_backend)
     if not target_node:
-        offline_target = video_nodes[0] if video_nodes else None
-        if offline_target and str(offline_target.get("colab_notebook_url") or "").strip():
-            asyncio.create_task(_trigger_colab_auto_wake(reason="video_gen", target_node_id=int(offline_target["id"])))
-        name = offline_target["node_name"] if offline_target else "colab-video-ads"
+        pref = (payload.target_backend or get_setting("video_compute_backend", "auto") or "auto").strip().lower()
         raise HTTPException(
             status_code=503,
-            detail=f"เครื่องสร้างวีดีโอ '{name}' ยังออฟไลน์อยู่ — กรุณาเปิดไฟล์ colab-video-ads.ipynb ใน Google Colab (L4/T4) แล้วกด Run all (ดาวน์โหลดได้จากเมนู Compute & Providers → {name} → .ipynb)",
+            detail=f"ไม่พบเครื่องสร้างวีดีโอที่ออนไลน์สำหรับโหมด '{pref}' — เปิดเครื่อง Vast.ai A100 SXM4 ได้ที่ #vast หรือเปิด colab-video-ads ได้ที่ #nodes",
         )
 
     nid = int(target_node["id"])
@@ -4403,6 +4399,7 @@ class DramaPipelineIn(BaseModel):
     num_frames: int = Field(default=49, ge=17, le=81)
     num_steps: int = Field(default=28, ge=12, le=40)
     enhance_prompt: bool = True
+    target_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab)$")
     stage_keyframe: bool = True
     stage_video: bool = True
     stage_lipsync: bool = False
@@ -4703,17 +4700,57 @@ async def launch_vast_cheapest(payload: VastLaunchCheapestIn, _: dict[str, Any] 
     return {**res, "mode": payload.mode, "offer": chosen}
 
 
-def _find_online_drama_node() -> Optional[dict[str, Any]]:
+def _find_online_drama_node(prefer_backend: Optional[str] = None) -> Optional[dict[str, Any]]:
+    pref = (prefer_backend or get_setting("video_compute_backend", "auto") or "auto").strip().lower()
     with db_session() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM colab_nodes ORDER BY priority ASC, id ASC").fetchall()]
     vast_online = [r for r in rows if str(r.get("node_type") or "") == "vast" and node_ws_registry.is_online(int(r["id"]))]
     colab_vid_online = [
         r for r in rows
-        if str(r.get("node_type") or "") != "local"
+        if str(r.get("node_type") or "colab") == "colab"
         and ("video" in str(r.get("node_name") or "").lower() or "wan" in str(r.get("supported_models") or "").lower())
         and node_ws_registry.is_online(int(r["id"]))
     ]
+    if pref == "vast":
+        return vast_online[0] if vast_online else None
+    if pref == "colab":
+        return colab_vid_online[0] if colab_vid_online else None
     return (vast_online or colab_vid_online or [None])[0]
+
+
+class ComputeBackendIn(BaseModel):
+    video_compute_backend: Optional[str] = Field(default=None, pattern="^(auto|vast|colab)$")
+    vast_auto_stop_enabled: Optional[bool] = None
+    vast_auto_stop_minutes: Optional[int] = Field(default=None, ge=5, le=720)
+
+
+@app.get("/api/compute/backend")
+def get_compute_backend_api(_: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        rows = [dict(r) for r in conn.execute("SELECT id, node_name, node_type, status, gpu_name, supported_models FROM colab_nodes").fetchall()]
+    vast_nodes = [r for r in rows if str(r.get("node_type") or "") == "vast"]
+    colab_vid_nodes = [r for r in rows if str(r.get("node_type") or "colab") == "colab" and ("video" in str(r.get("node_name") or "").lower() or "wan" in str(r.get("supported_models") or "").lower())]
+    return {
+        "ok": True,
+        "video_compute_backend": (get_setting("video_compute_backend", "auto") or "auto").strip().lower(),
+        "vast_auto_stop_enabled": _is_truthy_setting(get_setting("vast_auto_stop_enabled", "1")),
+        "vast_auto_stop_minutes": int(get_setting("vast_auto_stop_minutes", "30") or 30),
+        "vast_online": any(node_ws_registry.is_online(int(r["id"])) for r in vast_nodes),
+        "colab_video_online": any(node_ws_registry.is_online(int(r["id"])) for r in colab_vid_nodes),
+        "vast_nodes_count": len(vast_nodes),
+        "colab_video_nodes_count": len(colab_vid_nodes),
+    }
+
+
+@app.post("/api/compute/backend")
+def save_compute_backend_api(payload: ComputeBackendIn, _: dict[str, Any] = Depends(require_admin)):
+    if payload.video_compute_backend is not None:
+        set_setting("video_compute_backend", payload.video_compute_backend)
+    if payload.vast_auto_stop_enabled is not None:
+        set_setting("vast_auto_stop_enabled", "1" if payload.vast_auto_stop_enabled else "0")
+    if payload.vast_auto_stop_minutes is not None:
+        set_setting("vast_auto_stop_minutes", str(payload.vast_auto_stop_minutes))
+    return get_compute_backend_api(_)
 
 
 async def _execute_drama_job(job_rec: dict[str, Any], target: dict[str, Any], payload: DramaPipelineIn, user_id: Optional[int], client_ip: str, base_url: str) -> dict[str, Any]:
@@ -4838,7 +4875,7 @@ def v1_drama_job_detail(job_id: str, request: Request, response: Response):
 async def v1_drama_pipeline(payload: DramaPipelineIn, request: Request):
     cors = {"Access-Control-Allow-Origin": request.headers.get("origin") or "*"}
     caller = resolve_gateway_caller(request)
-    target = _find_online_drama_node()
+    target = _find_online_drama_node(prefer_backend=payload.target_backend)
     if not target:
         return JSONResponse(
             status_code=503,

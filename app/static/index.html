@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Prompt:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=19" />
+  <link rel="stylesheet" href="/static/styles.css?v=20" />
 </head>
 <body>
   <!-- Dynamic Island-style Toast Container (Top-Center) -->
@@ -647,6 +647,30 @@
 
           <div id="vast-summary-strip" class="vast-kpi-grid"></div>
 
+          <div class="bento-card vast-backend-bar">
+            <div class="vb-left">
+              <div class="vb-title">Compute Backend (เลือกว่าจะรันงานทั้งหมดบนอะไร)</div>
+              <div class="muted small">มีผลกับทั้ง <strong>Drama 4K Pipeline</strong>, <strong>Chatbot Video</strong> และ <strong>API <code>/v1/drama/*</code></strong></div>
+            </div>
+            <div class="vb-controls">
+              <div class="ios-segmented sm" id="vb-segmented" role="tablist" aria-label="เลือก Compute Backend">
+                <button class="seg-btn active" data-backend="auto" onclick="setComputeBackend('auto')">Auto (Vast → Colab)</button>
+                <button class="seg-btn" data-backend="vast" onclick="setComputeBackend('vast')"><span class="vk-dot" id="vb-dot-vast"></span>Vast.ai A100</button>
+                <button class="seg-btn" data-backend="colab" onclick="setComputeBackend('colab')"><span class="vk-dot" id="vb-dot-colab"></span>Google Colab</button>
+              </div>
+              <label class="vb-guard admin-only hidden" title="หยุดเครื่อง Vast.ai อัตโนมัติเมื่อไม่มีงาน">
+                <input type="checkbox" id="vb-autostop" checked onchange="saveComputeGuard()" />
+                <span>Auto-Stop เมื่อว่าง</span>
+                <select id="vb-autostop-min" class="input-sm" onchange="saveComputeGuard()" style="padding:2px 6px;font-size:12px;">
+                  <option value="15">15น.</option>
+                  <option value="30" selected>30น.</option>
+                  <option value="60">60น.</option>
+                  <option value="120">2ชม.</option>
+                </select>
+              </label>
+            </div>
+          </div>
+
           <div class="vast-split-layout">
             <!-- Left: Drama 4K Studio -->
             <div class="bento-card vast-studio-card">
@@ -693,7 +717,15 @@
                   <span class="muted small" style="margin-top:4px;display:block;">AI จะช่วยเกลาข้อความเป็น Cinematic English Prompt ให้อัตโนมัติ</span>
                 </div>
 
-                <div class="vast-controls-row">
+                <div class="vast-controls-row" style="grid-template-columns:1fr 1fr 1fr auto;">
+                  <div class="field">
+                    <label>เครื่องที่ใช้</label>
+                    <select id="drama-backend">
+                      <option value="auto" selected>Auto (ตามค่าด้านบน)</option>
+                      <option value="vast">Vast.ai A100</option>
+                      <option value="colab">Google Colab</option>
+                    </select>
+                  </div>
                   <div class="field">
                     <label>สัดส่วน</label>
                     <select id="drama-aspect">
@@ -954,6 +986,6 @@ print(res.choices[0].message.content)</code></pre>
     </div>
   </div>
 
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=23"></script>
 </body>
 </html>

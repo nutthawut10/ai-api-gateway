@@ -2005,3 +2005,17 @@ input:focus, select:focus, textarea:focus {
   display: flex; align-items: center; justify-content: space-between;
   gap: 10px; flex-wrap: wrap;
 }
+.vast-backend-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 14px; flex-wrap: wrap; padding: 14px 18px; margin-bottom: 14px;
+}
+.vb-title { font-size: 13.5px; font-weight: 600; color: var(--text-1); margin-bottom: 2px; }
+.vb-controls { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.vb-guard {
+  display: flex; align-items: center; gap: 6px; font-size: 12.5px;
+  color: var(--text-2); cursor: pointer; margin: 0; white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .vast-controls-row { grid-template-columns: 1fr 1fr !important; }
+  .vast-controls-row .vast-run-btn { grid-column: span 2; }
+}
