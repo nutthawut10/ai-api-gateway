@@ -3192,8 +3192,8 @@ async function loadVastMonitor() {
           plugins: { legend: { labels: { color: ink, font: { size: 11 } } } },
           scales: {
             x: { ticks: { color: muted, maxTicksLimit: 8 }, grid: { color: grid } },
-            y: { position: 'left', ticks: { color: muted, callback: v => `฿${v}` }, grid: { color: grid } },
-            y1: { position: 'right', beginAtZero: true, ticks: { color: muted, callback: v => `฿${v}` }, grid: { drawOnChartArea: false } },
+            y: { position: 'left', ticks: { color: muted, maxTicksLimit: 6, callback: v => `฿${Number(v).toFixed(2)}` }, grid: { color: grid } },
+            y1: { position: 'right', beginAtZero: true, ticks: { color: muted, maxTicksLimit: 6, callback: v => `฿${Number(v).toFixed(0)}` }, grid: { drawOnChartArea: false } },
           },
         },
       });
@@ -3221,11 +3221,11 @@ async function loadVastMonitor() {
             <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, Math.max(0, pct))}%;"></div></div>
           </div>`;
         hwEl.innerHTML = [
-          bar(`CPU${primary.live_cpu_cores ? ` (${primary.live_cpu_cores} cores)` : ''}`, `${cpuPct.toFixed(1)}%`, cpuPct),
-          bar('RAM', ramUsed != null ? `${ramUsed} / ${ramTot} GB (${ramPct.toFixed(1)}%)` : (ramTot ? `${ramTot} GB total` : '—'), ramPct),
-          bar(`GPU${primary.gpu_temp != null ? ` · ${primary.gpu_temp}°C` : ''}`, `${gpuPct.toFixed(1)}%`, gpuPct),
-          bar('VRAM', vTot > 0 ? `${(vUsed / 1024).toFixed(1)} / ${(vTot / 1024).toFixed(1)} GB (${vPct}%)` : '—', vPct),
-          bar('Disk', diskTot > 0 ? `${diskUsed} / ${diskTot} GB (${diskPct}%)` : '—', diskPct),
+          bar(`CPU${primary.live_cpu_cores ? ` (${primary.live_cpu_cores}c)` : ''}`, `${cpuPct.toFixed(1)}%`, cpuPct),
+          bar('RAM', ramUsed != null ? `${Number(ramUsed).toFixed(1)} / ${Number(ramTot).toFixed(0)} GB` : (ramTot ? `${Number(ramTot).toFixed(0)} GB` : '—'), ramPct),
+          bar(`GPU${primary.gpu_temp != null ? ` · ${primary.gpu_temp}°C` : ''}`, `${gpuPct.toFixed(0)}%`, gpuPct),
+          bar('VRAM', vTot > 0 ? `${(vUsed / 1024).toFixed(1)} / ${(vTot / 1024).toFixed(0)} GB` : '—', vPct),
+          bar('Disk', diskTot > 0 ? `${Number(diskUsed).toFixed(0)} / ${Number(diskTot).toFixed(0)} GB` : '—', diskPct),
         ].join('');
         hwEl.classList.remove('hidden');
       } else {
