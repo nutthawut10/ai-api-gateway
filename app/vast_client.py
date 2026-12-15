@@ -42,13 +42,19 @@ async def list_instances(api_key: str) -> list[dict[str, Any]]:
     for inst in raw or []:
         gpu_ram_mb = float(inst.get("gpu_ram") or 0)
         cpu_ram_mb = float(inst.get("cpu_ram") or 0)
+        mem_limit_gb = float(inst.get("mem_limit") or 0)
+        mem_usage_gb = float(inst.get("mem_usage") or 0) if inst.get("mem_usage") is not None else None
+        eff_cores = inst.get("cpu_cores_effective")
         out.append({
             "id": inst.get("id"),
             "label": inst.get("label") or f"vast-{inst.get('id')}",
             "gpu_name": inst.get("gpu_name") or "",
             "num_gpus": int(inst.get("num_gpus") or 1),
             "vram_gb": round(gpu_ram_mb / 1024.0, 1),
-            "ram_gb": round(cpu_ram_mb / 1024.0, 1),
+            "ram_gb": round(mem_limit_gb, 1) if mem_limit_gb > 0 else round(cpu_ram_mb / 1024.0, 1),
+            "mem_usage_gb": round(mem_usage_gb, 2) if mem_usage_gb is not None else None,
+            "mem_limit_gb": round(mem_limit_gb, 1) if mem_limit_gb > 0 else None,
+            "cpu_cores_effective": int(round(float(eff_cores))) if eff_cores else None,
             "status": inst.get("actual_status") or inst.get("cur_state") or "unknown",
             "status_msg": str(inst.get("status_msg") or "")[:180],
             "dph_total": round(float(inst.get("dph_total") or 0.0), 4),
