@@ -1802,6 +1802,20 @@ async def node_ws_endpoint(ws: WebSocket):
                 v_used = int(msg.get("vram_used_mb") or 0)
                 v_total = int(msg.get("vram_total_mb") or 0)
                 v_pct = round((v_used / v_total) * 100.0, 1) if v_total > 0 else 0.0
+                node_ws_registry.update_telemetry(
+                    node_id,
+                    {
+                        "gpu_name": str(msg.get("gpu_name") or "")[:120],
+                        "vram_used_mb": v_used,
+                        "vram_total_mb": v_total,
+                        "gpu_util_pct": int(float(msg["gpu_util_pct"])) if msg.get("gpu_util_pct") is not None else None,
+                        "gpu_temp_c": int(float(msg["gpu_temp_c"])) if msg.get("gpu_temp_c") is not None else None,
+                        "power_w": round(float(msg["power_w"]), 1) if msg.get("power_w") is not None else None,
+                        "gpu_tier": str(msg.get("gpu_tier") or "")[:40] or None,
+                        "active_stage": str(msg.get("active_stage") or "idle")[:60],
+                        "worker_version": str(msg.get("worker_version") or "")[:60] or None,
+                    },
+                )
                 with db_session() as conn:
                     cur_row = conn.execute("SELECT status, latency_ms, os_user, hostname, google_account FROM colab_nodes WHERE id=?", (node_id,)).fetchone()
                     st = "MAINTENANCE" if (cur_row and cur_row["status"] == "MAINTENANCE") else "ONLINE"
@@ -4710,10 +4724,13 @@ async def launch_vast_instance(payload: VastLaunchIn, _: dict[str, Any] = Depend
         )
         nid = cur.lastrowid
     onstart = (
-        "apt-get -qq update -y && apt-get -qq install -y ffmpeg curl >/dev/null 2>&1; "
-        "pip -q install --upgrade 'diffusers>=0.32.2' 'transformers>=4.49.0' accelerate sentencepiece ftfy 'imageio[ffmpeg]' websockets; "
-        "curl -fsSL https://ai.nutthawut.dev/api/vast/worker-script -o /root/vast_drama_worker.py; "
-        "nohup python3 /root/vast_drama_worker.py >/root/worker.log 2>&1 &"
+        "export HF_XET_HIGH_PERFORMANCE=1 HF_HUB_ENABLE_HF_TRANSFER=1; "
+        "pip -q install websockets || true; "
+        "curl -fsSL --max-time 30 https://ai.nutthawut.dev/api/vast/worker-script -o /root/vast_drama_worker.py; "
+        "nohup python3 /root/vast_drama_worker.py >/root/worker.log 2>&1 & "
+        "(apt-get -qq update -y && apt-get -qq install -y ffmpeg curl >/dev/null 2>&1; "
+        "pip -q install --upgrade 'diffusers>=0.32.2' 'transformers>=4.49.0' accelerate sentencepiece ftfy scipy 'imageio[ffmpeg]' protobuf spandrel opencv-python-headless bitsandbytes 'huggingface_hub[hf_transfer]' || true; "
+        "curl -fsSL --max-time 30 https://github.com/sfumato-ai/tela/releases/latest/download/tela-linux-x86_64 -o /usr/local/bin/tela && chmod +x /usr/local/bin/tela || true) >/root/deps.log 2>&1 &"
     )
     try:
         res = await _vast.create_instance(
@@ -4726,6 +4743,8 @@ async def launch_vast_instance(payload: VastLaunchIn, _: dict[str, Any] = Depend
                 "NODE_SECRET": raw_secret,
                 "GATEWAY_WS_URL": "wss://ai.nutthawut.dev/internal/nodes/ws",
                 "NODE_TYPE": "vast",
+                "HF_XET_HIGH_PERFORMANCE": "1",
+                "HF_HUB_ENABLE_HF_TRANSFER": "1",
             },
         )
     except Exception as e:
@@ -5045,55 +5064,71 @@ async def v1_vast_status(request: Request, response: Response):
     online_node = vast_node or colab_node
     cluster_nodes = []
     for r in (vast_online_list + colab_online_list):
+        nid = int(r["id"])
+        tel = node_ws_registry.get_telemetry(nid)
         cluster_nodes.append({
-            "id": int(r["id"]),
+            "id": nid,
             "node_name": r.get("node_name"),
             "node_type": r.get("node_type") or "colab",
-            "gpu_name": r.get("gpu_name") or "",
-            "vram_used_mb": int(r.get("vram_used_mb") or 0),
-            "vram_total_mb": int(r.get("vram_total_mb") or 0),
+            "gpu_name": tel.get("gpu_name") or r.get("gpu_name") or "",
+            "vram_used_mb": int(tel.get("vram_used_mb") if tel.get("vram_used_mb") is not None else (r.get("vram_used_mb") or 0)),
+            "vram_total_mb": int(tel.get("vram_total_mb") if tel.get("vram_total_mb") is not None else (r.get("vram_total_mb") or 0)),
+            "gpu_util_pct": tel.get("gpu_util_pct"),
+            "gpu_temp_c": tel.get("gpu_temp_c"),
+            "power_w": tel.get("power_w"),
+            "gpu_tier": tel.get("gpu_tier") or "",
+            "active_stage": tel.get("active_stage") or "idle",
+            "worker_version": tel.get("worker_version") or "",
             "online": True,
         })
+    primary_tel = node_ws_registry.get_telemetry(int(online_node["id"])) if online_node else {}
     cheapest = None
     balance_usd = None
     instances: list[dict[str, Any]] = []
+    fx = await _get_usd_thb_rate()
     if cfg["api_key"]:
-        try:
-            u_info = await _vast.get_user_info(cfg["api_key"])
-            balance_usd = round(float(u_info.get("credit") or u_info.get("balance") or 0.0), 4)
-        except Exception:
-            pass
-        try:
-            instances = await _vast.list_instances(cfg["api_key"])
-        except Exception:
-            pass
-        try:
-            offers = await _vast.search_offers(
+        u_res, i_res, o_res = await asyncio.gather(
+            _vast.get_user_info(cfg["api_key"]),
+            _vast.list_instances(cfg["api_key"]),
+            _vast.search_offers(
                 cfg["api_key"], gpu_name=cfg["default_gpu"],
                 min_vram_gb=cfg["min_vram_gb"], max_price=cfg["max_price"], limit=10,
-            )
-            cheapest = _pick_best_offers(offers).get("cheapest")
-        except Exception:
-            pass
+            ),
+            return_exceptions=True,
+        )
+        if isinstance(u_res, dict):
+            balance_usd = round(float(u_res.get("credit") or u_res.get("balance") or 0.0), 4)
+        if isinstance(i_res, list):
+            instances = i_res
+        if isinstance(o_res, list):
+            cheapest = _pick_best_offers(o_res).get("cheapest")
     return {
         "ok": True,
         "configured": bool(cfg["api_key"]),
         "vast_online": bool(vast_node),
         "vast_node": vast_node["node_name"] if vast_node else None,
-        "vast_gpu": vast_node.get("gpu_name") if vast_node else None,
+        "vast_gpu": (primary_tel.get("gpu_name") or vast_node.get("gpu_name")) if vast_node else None,
         "colab_online": bool(colab_node),
         "colab_node": colab_node["node_name"] if colab_node else None,
         "colab_gpu": colab_node.get("gpu_name") if colab_node else None,
         "cluster_nodes": cluster_nodes,
-        "usd_thb_rate": 34.5,
+        "usd_thb_rate": fx,
         "balance_usd": balance_usd,
         "target_gpu": cfg["default_gpu"],
         "cheapest_offer": cheapest,
         "instances": instances,
+        # Live GPU telemetry for active node (Drama Studio HUD)
+        "vram_used_mb": int(primary_tel.get("vram_used_mb") if primary_tel.get("vram_used_mb") is not None else ((online_node or {}).get("vram_used_mb") or 0)),
+        "vram_total_mb": int(primary_tel.get("vram_total_mb") if primary_tel.get("vram_total_mb") is not None else ((online_node or {}).get("vram_total_mb") or 0)),
+        "gpu_util_pct": primary_tel.get("gpu_util_pct"),
+        "gpu_temp_c": primary_tel.get("gpu_temp_c"),
+        "power_w": primary_tel.get("power_w"),
+        "active_stage": primary_tel.get("active_stage") or ("idle" if online_node else "offline"),
+        "worker_version": primary_tel.get("worker_version") or "",
         # Legacy compatibility fields
         "drama_gpu_online": bool(online_node),
         "active_node": online_node["node_name"] if online_node else None,
-        "gpu_name": online_node.get("gpu_name") if online_node else None,
+        "gpu_name": (primary_tel.get("gpu_name") or online_node.get("gpu_name")) if online_node else None,
     }
 
 
@@ -5124,7 +5159,7 @@ async def v1_vast_instance_action(instance_id: int, request: Request):
     act = str((body or {}).get("action") or "").strip().lower()
     if act not in ("start", "stop", "destroy"):
         raise HTTPException(status_code=400, detail="action must be start, stop, or destroy")
-    return await control_vast_instance(instance_id, VastActionIn(action=act), {"id": caller.get("user_id") or 1, "role": "admin"})
+    return await vast_instance_action(instance_id, VastActionIn(action=act), {"id": caller.get("user_id") or 1, "role": "admin"})
 
 
 @app.get("/v1/drama/jobs")
@@ -5298,47 +5333,105 @@ async def _call_elevenlabs_tts(text: str, model_id: str, voice_id: str, api_key:
         return r.content, mid
 
 
-async def _call_gemini_tts(text: str, model_id: str, voice_name: str, style_hint: str, api_key: str) -> tuple[bytes, str]:
-    mid = "gemini-2.5-pro-preview-tts" if "pro" in (model_id or "").lower() else "gemini-2.5-flash-preview-tts"
-    allowed_voices = {"Kore", "Aoede", "Puck", "Charon", "Fenrir", "Leda", "Orus", "Zephyr"}
-    vname = voice_name if voice_name in allowed_voices else "Kore"
-    prompt_txt = f"{style_hint.strip()}: {text}" if style_hint.strip() else text
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent?key={api_key.strip()}"
+_GEMINI_TTS_VOICES: dict[str, str] = {
+    v.lower(): v for v in (
+        # Official Gemini 2.5 prebuilt TTS voices (female + male)
+        "Achernar", "Achird", "Algenib", "Algieba", "Alnilam", "Aoede", "Autonoe",
+        "Callirrhoe", "Charon", "Despina", "Enceladus", "Erinome", "Fenrir", "Gacrux",
+        "Iapetus", "Kore", "Laomedeia", "Leda", "Orus", "Puck", "Pulcherrima",
+        "Rasalgethi", "Sadachbia", "Sadaltager", "Schedar", "Sulafat", "Umbriel",
+        "Vindemiatrix", "Zephyr", "Zubenelgenubi",
+    )
+}
+
+
+def _resolve_gemini_tts_voice(voice_name: str, gender: str = "") -> str:
+    raw = (voice_name or "").strip()
+    low = raw.lower()
+    if low in _GEMINI_TTS_VOICES:
+        return _GEMINI_TTS_VOICES[low]
+    # Check if voice_name contains a known Gemini voice token (e.g. "gemini-charon")
+    for k, canonical in _GEMINI_TTS_VOICES.items():
+        if k in low and len(k) >= 4:
+            return canonical
+    g = (gender or "").strip().lower()
+    # Explicit female hints first so "female" does not match substring "male"
+    if g in ("female", "f", "woman", "girl") or any(
+        tok in low for tok in ("female", "premwadee", "achara", "woman", "girl", "soprano", "alto", "lady", "rachel", "bella", "aria")
+    ):
+        return "Aoede" if "warm" in low or "achara" in low else "Kore"
+    if g in ("male", "m", "man", "boy") or any(
+        tok in low for tok in ("niwat", "male", "man", "boy", "guy", "baritone", "deep", "bass", "father", "dad", "king", "boss", "adam", "antoni")
+    ):
+        return "Fenrir" if any(k in low for k in ("deep", "boss", "antagonist", "villain", "father", "king")) else "Charon"
+    return "Kore"
+
+
+async def _call_gemini_tts(
+    text: str,
+    model_id: str,
+    voice_name: str,
+    style_hint: str,
+    api_key: str,
+    gender: str = "",
+) -> tuple[bytes, str, str]:
+    primary = "gemini-2.5-pro-preview-tts" if "pro" in (model_id or "").lower() else "gemini-2.5-flash-preview-tts"
+    secondary = "gemini-2.5-flash-preview-tts" if primary == "gemini-2.5-pro-preview-tts" else "gemini-2.5-pro-preview-tts"
+    vname = _resolve_gemini_tts_voice(voice_name, gender=gender)
+    hint = (style_hint or "").strip()
+    directive = (
+        f"Read the following dialogue aloud verbatim ({hint}). Output audio only, do not reply or add any words:"
+        if hint
+        else "Read the following dialogue aloud verbatim with natural emotional acting. Output audio only, do not reply or add any words:"
+    )
+    prompt_txt = f"{directive}\n{text[:1850]}"
     body = {
-        "contents": [{"parts": [{"text": prompt_txt[:2000]}]}],
+        "contents": [{"parts": [{"text": prompt_txt}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": vname}}},
         },
     }
+    last_err = ""
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=12.0)) as client:
-        r = await client.post(url, json=body)
-        if r.status_code >= 400:
-            raise RuntimeError(f"Gemini TTS HTTP {r.status_code}: {r.text[:250]}")
-        data = r.json()
-    parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-    for p in parts:
-        inline = p.get("inlineData") or {}
-        b64 = inline.get("data") or ""
-        if b64:
-            raw = base64.b64decode(b64)
-            mime = str(inline.get("mimeType") or "").lower()
-            if "wav" in mime or raw[:4] == b"RIFF":
-                return raw, mid
-            sr = 24000
-            m_sr = re.search(r"rate=(\d+)", mime)
-            if m_sr:
-                sr = int(m_sr.group(1))
-            return _pcm16_to_wav(raw, sample_rate=sr, channels=1), mid
-    raise RuntimeError("Gemini TTS returned no audio data")
+        for mid in (primary, secondary):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent?key={api_key.strip()}"
+            r = await client.post(url, json=body)
+            if r.status_code >= 400:
+                last_err = f"{mid} HTTP {r.status_code}: {r.text[:220]}"
+                continue
+            data = r.json()
+            parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+            for p in parts:
+                inline = p.get("inlineData") or {}
+                b64 = inline.get("data") or ""
+                if b64:
+                    raw = base64.b64decode(b64)
+                    mime = str(inline.get("mimeType") or "").lower()
+                    if "wav" in mime or raw[:4] == b"RIFF":
+                        return raw, mid, vname
+                    sr = 24000
+                    m_sr = re.search(r"rate=(\d+)", mime)
+                    if m_sr:
+                        sr = int(m_sr.group(1))
+                    return _pcm16_to_wav(raw, sample_rate=sr, channels=1), mid, vname
+            last_err = f"{mid} returned no audio data"
+    raise RuntimeError(f"Gemini TTS failed: {last_err}")
 
 
-async def _call_gemini_storyboard_image(prompt: str, aspect_ratio: str, model_id: str, api_key: str) -> tuple[str, str]:
+async def _call_gemini_storyboard_image(prompt: str, aspect_ratio: str, model_id: str, api_key: str, ref_b64: str = "") -> tuple[str, str]:
     mid = model_id if model_id in ("gemini-2.5-flash-image", "gemini-3.1-flash-image", "gemini-3-pro-image") else "gemini-2.5-flash-image"
-    ar_hint = " Vertical 9:16 portrait frame." if aspect_ratio == "9:16" else (" Widescreen 16:9 frame." if aspect_ratio == "16:9" else "")
+    ar_hint = " Vertical 9:16 portrait frame." if aspect_ratio == "9:16" else (" Vertical 3:4 portrait frame." if aspect_ratio == "3:4" else (" Widescreen 16:9 frame." if aspect_ratio == "16:9" else ""))
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{mid}:generateContent?key={api_key.strip()}"
+    req_parts: list[dict[str, Any]] = []
+    clean_ref = (ref_b64 or "").strip()
+    if "," in clean_ref and clean_ref.startswith("data:"):
+        clean_ref = clean_ref.split(",", 1)[1]
+    if clean_ref:
+        req_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": clean_ref}})
+    req_parts.append({"text": (prompt + ar_hint)[:1800]})
     body = {
-        "contents": [{"parts": [{"text": (prompt + ar_hint)[:1800]}]}],
+        "contents": [{"parts": req_parts}],
         "generationConfig": {"responseModalities": ["IMAGE", "TEXT"]},
     }
     async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=12.0)) as client:
@@ -5407,21 +5500,32 @@ async def v1_audio_speech(request: Request):
         else:
             errors.append("elevenlabs: api key not configured (falling back)")
 
+    gender = str((body or {}).get("gender") or "").strip().lower()
+    has_ref_audio = bool(str((body or {}).get("reference_audio_base64") or "").strip())
     gem_cfg = _get_gemini_config()
-    want_gemini = provider in ("gemini", "gemini_pro", "google") or "gemini" in model_req
+    want_gemini = (
+        provider in ("gemini", "gemini_pro", "google")
+        or "gemini" in model_req
+        or (want_eleven and not has_ref_audio)
+    )
     if want_gemini and gem_cfg["api_key"]:
+        gem_model_req = model_req or provider
+        if want_eleven and "gemini" not in gem_model_req:
+            gem_model_req = "gemini-2.5-pro-preview-tts"
         try:
-            wav_bytes, used_m = await _call_gemini_tts(text, model_req or provider, voice, style_hint, gem_cfg["api_key"])
+            wav_bytes, used_m, used_v = await _call_gemini_tts(
+                text, gem_model_req, voice, style_hint, gem_cfg["api_key"], gender=gender,
+            )
             lat = round((time.perf_counter() - t0) * 1000.0, 1)
             log_gateway_request(
                 api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
                 endpoint="/v1/audio/speech", model_name=used_m, status_code=200,
-                latency_ms=lat, request_preview=text[:300], response_preview=f"{len(wav_bytes)}B wav",
+                latency_ms=lat, request_preview=text[:300], response_preview=f"{len(wav_bytes)}B wav ({used_v})",
                 client_ip=get_client_ip(request),
             )
             return Response(
                 content=wav_bytes, media_type="audio/wav",
-                headers={"X-TTS-Model": used_m, "X-TTS-Node": "gemini-cloud"},
+                headers={"X-TTS-Model": used_m, "X-TTS-Voice": used_v, "X-TTS-Node": "gemini-cloud"},
             )
         except Exception as exc:
             errors.append(f"gemini-tts: {str(exc)[:180]}")
@@ -5464,17 +5568,19 @@ async def v1_audio_speech(request: Request):
 
     if not want_gemini and gem_cfg["api_key"]:
         try:
-            wav_bytes, used_m = await _call_gemini_tts(text, "gemini-2.5-flash-preview-tts", voice, style_hint, gem_cfg["api_key"])
+            wav_bytes, used_m, used_v = await _call_gemini_tts(
+                text, "gemini-2.5-pro-preview-tts", voice, style_hint, gem_cfg["api_key"], gender=gender,
+            )
             lat = round((time.perf_counter() - t0) * 1000.0, 1)
             log_gateway_request(
                 api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
                 endpoint="/v1/audio/speech", model_name=used_m, status_code=200,
-                latency_ms=lat, request_preview=text[:300], response_preview=f"{len(wav_bytes)}B wav (fallback)",
+                latency_ms=lat, request_preview=text[:300], response_preview=f"{len(wav_bytes)}B wav ({used_v} fallback)",
                 client_ip=get_client_ip(request),
             )
             return Response(
                 content=wav_bytes, media_type="audio/wav",
-                headers={"X-TTS-Model": used_m, "X-TTS-Node": "gemini-cloud-fallback"},
+                headers={"X-TTS-Model": used_m, "X-TTS-Voice": used_v, "X-TTS-Node": "gemini-cloud-fallback"},
             )
         except Exception as exc:
             errors.append(f"gemini-fallback: {str(exc)[:160]}")
@@ -5512,7 +5618,9 @@ async def v1_videos_status(request: Request):
         gpu_tier = "GPU"
     else:
         gpu_tier = "CPU"
-    worker_version = str((node.get("worker_version") if node else "") or "4.1.0-l4-safe")
+    node_tel = node_ws_registry.get_telemetry(nid) if (nid and is_on) else {}
+    vast_tel = node_ws_registry.get_telemetry(int(vast_online["id"])) if vast_online else {}
+    worker_version = str(node_tel.get("worker_version") or (node.get("worker_version") if node else "") or "4.3.0-lakorn-cinema")
     return {
         "online": is_on,
         "node_id": nid,
@@ -5521,8 +5629,11 @@ async def v1_videos_status(request: Request):
         "gpu_info": gpu_info,
         "gpu_tier": gpu_tier,
         "worker_version": worker_version,
-        "vram_used_mb": vram_used,
-        "vram_total_mb": vram_total,
+        "vram_used_mb": int(node_tel.get("vram_used_mb") if node_tel.get("vram_used_mb") is not None else vram_used),
+        "vram_total_mb": int(node_tel.get("vram_total_mb") if node_tel.get("vram_total_mb") is not None else vram_total),
+        "gpu_util_pct": node_tel.get("gpu_util_pct"),
+        "gpu_temp_c": node_tel.get("gpu_temp_c"),
+        "active_stage": node_tel.get("active_stage") or ("idle" if is_on else "offline"),
         "latency_ms": float((node.get("latency_ms") if node and node.get("latency_ms") is not None else (node.get("last_latency_ms") if node else 0)) or 0),
         "uptime_seconds": int(node.get("uptime_seconds") or 0) if node else 0,
         "colab_notebook_url": str(node.get("colab_notebook_url") or "") if node else "",
@@ -5530,7 +5641,13 @@ async def v1_videos_status(request: Request):
         "wake_detail": "" if is_on else (get_setting(f"node_wake_detail_{nid}", "") if nid else ""),
         "vast_online": vast_online is not None,
         "vast_node": vast_online["node_name"] if vast_online else None,
-        "vast_gpu": (vast_online.get("gpu_name") or "") if vast_online else "",
+        "vast_gpu": (vast_tel.get("gpu_name") or (vast_online.get("gpu_name") or "")) if vast_online else "",
+        "vast_vram_used_mb": int(vast_tel.get("vram_used_mb") if vast_tel.get("vram_used_mb") is not None else ((vast_online or {}).get("vram_used_mb") or 0)),
+        "vast_vram_total_mb": int(vast_tel.get("vram_total_mb") if vast_tel.get("vram_total_mb") is not None else ((vast_online or {}).get("vram_total_mb") or 0)),
+        "vast_gpu_util_pct": vast_tel.get("gpu_util_pct"),
+        "vast_gpu_temp_c": vast_tel.get("gpu_temp_c"),
+        "vast_active_stage": vast_tel.get("active_stage") or ("idle" if vast_online else "offline"),
+        "vast_worker_version": vast_tel.get("worker_version") or "",
         "models": ["ltx-2.5-22b", "wan2.2-i2v-14b", "wan2.1-i2v-14b-720p", "wan2.1-i2v-14b-480p", "wan2.1-t2v-1.3b", "ltx-video-i2v", "f5-tts-thai", "mms-tts"],
         "queued_jobs": sum(1 for j in _V1_VIDEO_JOBS.values() if j.get("status") in {"queued", "running"}),
         "cancelled_jobs": sum(1 for j in _V1_VIDEO_JOBS.values() if j.get("status") == "cancelled"),
@@ -5629,9 +5746,10 @@ async def v1_images_storyboard(request: Request):
     errors: list[str] = []
 
     want_gemini = image_target in ("gateway_imagen", "imagen", "gemini") or "gemini" in image_target or target_backend == "gemini"
+    ref_b64 = str((body or {}).get("reference_image_base64") or "").strip()
     if want_gemini and gem_cfg["api_key"]:
         try:
-            img_b64, model_name = await _call_gemini_storyboard_image(prompt, aspect_ratio, image_target, gem_cfg["api_key"])
+            img_b64, model_name = await _call_gemini_storyboard_image(prompt, aspect_ratio, image_target, gem_cfg["api_key"], ref_b64=ref_b64)
             lat = round((time.perf_counter() - t0) * 1000.0, 1)
             log_gateway_request(
                 api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
@@ -5652,7 +5770,13 @@ async def v1_images_storyboard(request: Request):
             res = await node_ws_registry.call(
                 nid,
                 "generate_storyboard_image",
-                {"prompt": prompt[:1000], "aspect_ratio": aspect_ratio, "seed": seed, "image_target": image_target},
+                {
+                    "prompt": prompt[:1000],
+                    "aspect_ratio": aspect_ratio,
+                    "seed": seed,
+                    "image_target": image_target,
+                    "reference_image_base64": ref_b64,
+                },
                 timeout=180.0,
             )
             img_b64 = str((res or {}).get("image_base64") or "")
@@ -5671,7 +5795,7 @@ async def v1_images_storyboard(request: Request):
 
     if not want_gemini and gem_cfg["api_key"]:
         try:
-            img_b64, model_name = await _call_gemini_storyboard_image(prompt, aspect_ratio, "gemini-2.5-flash-image", gem_cfg["api_key"])
+            img_b64, model_name = await _call_gemini_storyboard_image(prompt, aspect_ratio, "gemini-2.5-flash-image", gem_cfg["api_key"], ref_b64=ref_b64)
             lat = round((time.perf_counter() - t0) * 1000.0, 1)
             log_gateway_request(
                 api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=None,
@@ -5704,7 +5828,13 @@ async def v1_videos_lip_sync(request: Request):
         raise HTTPException(status_code=400, detail="video_base64 and audio_base64 are required")
     target_backend = str((body or {}).get("target_backend") or "auto").strip().lower()
     engine = str((body or {}).get("engine") or "latentsync").strip().lower()
-    nodes = _ordered_online_gpu_nodes(target_backend)
+    nodes = list(_ordered_online_gpu_nodes(target_backend))
+    if target_backend != "auto":
+        seen_ids = {int(n["id"]) for n in nodes}
+        for fb_node in _ordered_online_gpu_nodes("auto"):
+            if int(fb_node["id"]) not in seen_ids:
+                nodes.append(fb_node)
+                seen_ids.add(int(fb_node["id"]))
     if not nodes:
         raise HTTPException(status_code=503, detail="No GPU node online for lip-sync")
     t0 = time.perf_counter()
@@ -5719,22 +5849,30 @@ async def v1_videos_lip_sync(request: Request):
                 timeout=300.0,
             )
             out_b64 = str((res or {}).get("video_base64") or "")
-            if out_b64:
+            applied = bool((res or {}).get("applied", False))
+            real_engine = str((res or {}).get("engine") or engine)
+            if out_b64 and applied:
                 lat = round((time.perf_counter() - t0) * 1000.0, 1)
-                applied = bool((res or {}).get("applied", False))
                 log_gateway_request(
                     api_key_id=caller.get("api_key_id"), user_id=caller.get("user_id"), node_id=nid,
-                    endpoint="/v1/videos/lip-sync", model_name=str((res or {}).get("engine") or engine), status_code=200,
+                    endpoint="/v1/videos/lip-sync", model_name=real_engine, status_code=200,
                     latency_ms=lat, request_preview="lip-sync", response_preview=f"applied={applied}",
                     client_ip=get_client_ip(request),
                 )
-                out = {"ok": True, "video_base64": out_b64, "applied": applied, "node_name": node["node_name"]}
+                out = {
+                    "ok": True,
+                    "video_base64": out_b64,
+                    "applied": True,
+                    "engine": real_engine,
+                    "node_name": node["node_name"],
+                }
                 if (res or {}).get("note"):
                     out["note"] = str(res["note"])
                 return out
+            last_err = f"{node.get('node_name')}: {str((res or {}).get('note') or 'applied=False')[:180]}"
         except Exception as exc:
             last_err = f"{node.get('node_name')}: {str(exc)[:180]}"
-    return {"ok": True, "video_base64": video_b64, "applied": False, "note": last_err or "lip-sync unavailable"}
+    return {"ok": True, "video_base64": video_b64, "applied": False, "engine": engine, "note": last_err or "lip-sync unavailable"}
 
 
 def _local_ffmpeg_upscale(video_b64: str, target_res: str = "1080p") -> dict[str, Any]:
