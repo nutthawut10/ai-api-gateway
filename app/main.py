@@ -4718,13 +4718,14 @@ async def launch_vast_instance(payload: VastLaunchIn, _: dict[str, Any] = Depend
         )
         nid = cur.lastrowid
     onstart = (
-        "export HF_XET_HIGH_PERFORMANCE=1 HF_HUB_ENABLE_HF_TRANSFER=1; "
+        "export HF_HUB_DISABLE_XET=1 HF_HUB_ENABLE_HF_TRANSFER=1; "
+        "unset HF_XET_HIGH_PERFORMANCE; "
         "pip -q install websockets || true; "
         "curl -fsSL --max-time 30 https://ai.nutthawut.dev/api/vast/worker-script -o /root/vast_drama_worker.py; "
         "nohup python3 /root/vast_drama_worker.py >/root/worker.log 2>&1 & "
         "(apt-get -qq update -y && apt-get -qq install -y ffmpeg curl >/dev/null 2>&1; "
-        "pip -q install --upgrade 'diffusers>=0.32.2' 'transformers>=4.49.0' accelerate sentencepiece ftfy scipy 'imageio[ffmpeg]' protobuf spandrel opencv-python-headless bitsandbytes 'huggingface_hub[hf_transfer]' || true; "
-        "curl -fsSL --max-time 30 https://github.com/sfumato-ai/tela/releases/latest/download/tela-linux-x86_64 -o /usr/local/bin/tela && chmod +x /usr/local/bin/tela || true) >/root/deps.log 2>&1 &"
+        "python3 -c \"import importlib.metadata as m; pkgs=('torch','torchvision','torchaudio'); open('/tmp/torch_pin.txt','w').write('\\n'.join(f'{p}=={m.version(p)}' for p in pkgs if any(d.metadata.get('Name','').lower()==p for d in m.distributions())))\" || true; "
+        "pip -q install -c /tmp/torch_pin.txt --upgrade-strategy only-if-needed 'diffusers>=0.32.2' 'transformers>=4.49.0' accelerate sentencepiece ftfy scipy 'imageio[ffmpeg]' protobuf spandrel opencv-python-headless bitsandbytes 'huggingface_hub[hf_transfer]' || true) >/root/deps.log 2>&1 &"
     )
     try:
         res = await _vast.create_instance(
@@ -4737,7 +4738,7 @@ async def launch_vast_instance(payload: VastLaunchIn, _: dict[str, Any] = Depend
                 "NODE_SECRET": raw_secret,
                 "GATEWAY_WS_URL": "wss://ai.nutthawut.dev/internal/nodes/ws",
                 "NODE_TYPE": "vast",
-                "HF_XET_HIGH_PERFORMANCE": "1",
+                "HF_HUB_DISABLE_XET": "1",
                 "HF_HUB_ENABLE_HF_TRANSFER": "1",
             },
         )
@@ -6115,7 +6116,17 @@ async def v1_get_video_job(job_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Video job not found")
     if job.get("user_id") != caller.get("user_id") and caller.get("mode") != "session":
         raise HTTPException(status_code=403, detail="Forbidden")
-    return {k: v for k, v in job.items() if k != "user_id"}
+    out = {k: v for k, v in job.items() if k != "user_id"}
+    if str(out.get("status") or "") in {"queued", "running"} and out.get("node_id") is not None:
+        try:
+            tel = node_ws_registry.get_telemetry(int(out["node_id"])) or {}
+            st = str(tel.get("active_stage") or "").strip()
+            if st:
+                out["active_stage"] = st
+                out["stage"] = st
+        except Exception:
+            pass
+    return out
 
 
 async def _cancel_v1_video_job(job_id: str, request: Request) -> dict[str, Any]:
